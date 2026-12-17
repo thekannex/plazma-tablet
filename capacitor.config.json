@@ -1,0 +1,7 @@
+{
+  "appId": "com.thekannex.plazmatablet",
+  "appName": "Plazma Tablet",
+  "webDir": "www",
+  "server": { "androidScheme": "http" },
+  "android": { "allowMixedContent": true }
+}

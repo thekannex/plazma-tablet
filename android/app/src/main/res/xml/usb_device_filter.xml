@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Takılınca uygulamayı açan USB seri cihazlar -->
+<resources>
+    <!-- Silicon Labs CP210x (0x10C4) -->
+    <usb-device vendor-id="4292" />
+    <!-- WCH CH340 / CH341 (0x1A86) -->
+    <usb-device vendor-id="6790" />
+    <!-- Espressif ESP32 yerli USB (0x303A) -->
+    <usb-device vendor-id="12346" />
+</resources>

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Plazma Tablet</string>
+    <string name="title_activity_main">Plazma Tablet</string>
+    <string name="package_name">com.thekannex.plazmatablet</string>
+    <string name="custom_url_scheme">com.thekannex.plazmatablet</string>
+</resources>
