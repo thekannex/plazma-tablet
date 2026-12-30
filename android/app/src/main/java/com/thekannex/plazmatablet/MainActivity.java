@@ -14,6 +14,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(UsbSerialPlugin.class);
         registerPlugin(DevicePlugin.class);
         registerPlugin(UpdatePlugin.class);
+        registerPlugin(LocalNetPlugin.class);
         super.onCreate(savedInstanceState);
         hideSystemBars();
     }

@@ -2,13 +2,15 @@
 // Saf kısımlar (sheetFrame, copyLabels, angleText, fitInfo) Node'da test edilir.
 // Ayarlar app.setNest ile değişir; iş 150 ms sonra yeniden hesaplanır ve 'job' olayıyla ekran tazelenir.
 import { h } from './dom.js';
+import { attachKeypad } from './keypad.js';
 import { parseNum } from './tab-params.js';
-import { CORNERS, MAX_COUNT, bestOrientation, partBounds } from '../gcode/nest.js';
+import { CORNERS, LAYOUTS, MAX_COUNT, layoutCells } from '../gcode/nest.js';
 import { jobProblem } from '../job/pipeline.js';
 import { formatNumber } from '../gcode/params.js';
 import { fmtDeg } from '../job/precheck.js';
 
 export const CORNER_LABELS = { fl: 'Sol ön', fr: 'Sağ ön', rl: 'Sol arka', rr: 'Sağ arka' };
+export const LAYOUT_LABELS = { grid: 'Düz', flip: 'Ters çevirmeli', stagger: 'Kaydırmalı' };
 
 // Sac çerçevesi (iş koordinatı): iş sıfırı sac köşesindedir; dikdörtgen (0,0)'dan seçili köşenin
 // yönüne doğru uzanır. deg: sac açısı; çizimde çerçeve (0,0) etrafında bu kadar döndürülür.
@@ -34,6 +36,20 @@ export function copyLabels(job) {
   return out;
 }
 
+export const WAIT_CHOICES = [0, 5, 10, 20, 30]; // kopyalar arası bekleme seçenekleri (s)
+
+// Soğutmalı kesim açıklaması (adet >= 2): sıra ve toplam bekleme
+export function coolText(nest) {
+  const skip = nest.order === 'skip';
+  const w = Number.isFinite(nest.waitSec) && nest.waitSec > 0 ? nest.waitSec : 0;
+  if (!skip && !w) return 'Kopyalar yan yana sırayla kesilir, arada beklenmez.';
+  const a = skip ? 'Kopyalar birer atlanarak kesilir (çizimdeki numaralar kesim sırası)' : 'Kopyalar yan yana sırayla kesilir';
+  if (!w) return a + '.';
+  const total = w * (nest.count - 1);
+  const tt = total >= 60 ? `${Math.floor(total / 60)} dk ${total % 60 ? (total % 60) + ' s' : ''}`.trim() : `${total} s`;
+  return `${a}; her kopyadan sonra ${w} s beklenir (toplam ${tt}).`;
+}
+
 // Sac açısı bilgi satırı; info = app.angleInfo() → { state: none|ok|stale|unknown, deg }
 // live: kart bağlı ve canlı mı (değilse "unknown" bağlantı beklemektir)
 export function angleText(info, live = true) {
@@ -50,26 +66,36 @@ export function cornerWarnText(app) {
   return `Köşe, açı ölçülürken '${CORNER_LABELS[was] ?? was}' idi; köşe değiştiyse yeniden ölçün`;
 }
 
-const boundsCache = new WeakMap();
-function partBoundsOf(program) {
-  if (!program) return null;
-  if (boundsCache.has(program)) return boundsCache.get(program);
-  let b = null;
-  try { b = partBounds(program); } catch { b = null; }
-  boundsCache.set(program, b);
-  return b;
+// Sığan adet hesabı (düzen x yön) program başına saklanır: ekran her tazelendiğinde yeniden hesaplanmaz
+const fitCache = new WeakMap();
+function capacity(program, nest, layout, orient) {
+  if (!fitCache.has(program)) fitCache.set(program, new Map());
+  const m = fitCache.get(program);
+  const key = [layout, orient, nest.gap, nest.margin, nest.sheetW, nest.sheetH, nest.corner].join('|');
+  if (!m.has(key)) {
+    let n = null;
+    try {
+      n = layoutCells(program, { gap: nest.gap, margin: nest.margin, sheetW: nest.sheetW, sheetH: nest.sheetH, corner: nest.corner, orient, layout }).length;
+    } catch { n = null; }
+    if (m.size > 60) m.clear();
+    m.set(key, n);
+  }
+  return m.get(key);
 }
 
-// Bu saca en çok kaç parça sığar ve öbür yön daha çok sığdırıyor mu.
-// → { max, other: { orient, max } | null } ya da null (kesim konturu yok)
+// Bu saca en çok kaç parça sığar, öbür yön daha çok sığdırıyor mu ve her düzende kaç tane sığar.
+// → { max, other: { orient, max } | null, layouts: { grid, flip, stagger } } ya da null (kesim konturu yok)
 export function fitInfo(program, nest, job) {
-  const bounds = partBoundsOf(program);
-  if (!bounds) return null;
-  const r = bestOrientation({ bounds, sheetW: nest.sheetW, sheetH: nest.sheetH, gap: nest.gap, margin: nest.margin });
-  const cur = nest.orient === 90 ? r.max90 : r.max0;
-  const oth = nest.orient === 90 ? r.max0 : r.max90;
+  if (!program || !program.contours?.length) return null;
+  const layout = nest.layout ?? 'grid';
+  const o = nest.orient === 90 ? 90 : 0;
+  const cur = capacity(program, nest, layout, o);
+  if (cur === null) return null;
+  const oth = capacity(program, nest, layout, o === 90 ? 0 : 90) ?? 0;
+  const layouts = {};
+  for (const l of LAYOUTS) layouts[l] = capacity(program, nest, l, o) ?? 0;
   const max = job && job.count >= 2 && job.max != null ? job.max : cur;
-  return { max, other: oth > cur ? { orient: nest.orient === 90 ? 0 : 90, max: oth } : null };
+  return { max, other: oth > cur ? { orient: o === 90 ? 0 : 90, max: oth } : null, layouts };
 }
 
 // --- arayüz ---
@@ -90,6 +116,7 @@ export function renderNestTab(root, app) {
     const el = h('input', {
       class: 'num', type: 'text', inputmode: int ? 'numeric' : 'decimal', autocomplete: 'off', 'aria-label': label,
     });
+    attachKeypad(el, { label, decimal: !int });
     const ok = (n) => Number.isFinite(n) && n >= min && n <= max && (!int || Number.isInteger(n));
     el.addEventListener('input', () => {
       const n = parseNum(el.value);
@@ -136,6 +163,28 @@ export function renderNestTab(root, app) {
     el: h('button', { class: 'chip', onclick: () => { app.fb?.press(); app.setNest({ orient: deg }); refresh(); } }, deg + '°'),
   }));
   const orientRow = h('div', { class: 'steprow' }, h('span', { class: 'lbl' }, 'Yön'), ...orientBtns.map((o) => o.el));
+
+  // dizilim düzeni: düz ızgara / ters çevirmeli / kaydırmalı (parça şekline göre)
+  const layoutBtns = LAYOUTS.map((code) => ({
+    code,
+    el: h('button', { class: 'chip', onclick: () => { app.fb?.press(); app.setNest({ layout: code }); refresh(); } }, LAYOUT_LABELS[code]),
+  }));
+  const layoutRow = h('div', { class: 'steprow nest-layout' }, h('span', { class: 'lbl' }, 'Dizilim'), ...layoutBtns.map((o) => o.el));
+
+  // soğutmalı kesim: kopya sırası (düz / atlayarak) ve kopyalar arası bekleme
+  const orderBtns = [['plain', 'Düz'], ['skip', 'Atlayarak']].map(([code, label]) => ({
+    code,
+    el: h('button', { class: 'chip', onclick: () => { app.fb?.press(); app.setNest({ order: code }); refresh(); } }, label),
+  }));
+  const waitBtns = WAIT_CHOICES.map((s) => ({
+    s,
+    el: h('button', { class: 'chip', onclick: () => { app.fb?.press(); app.setNest({ waitSec: s }); refresh(); } }, String(s)),
+  }));
+  const coolBox = h('div', { class: 'nest-cool' },
+    h('h3', {}, 'Soğutmalı kesim'),
+    h('div', { class: 'steprow' }, h('span', { class: 'lbl' }, 'Sıra'), ...orderBtns.map((o) => o.el)),
+    h('div', { class: 'steprow' }, h('span', { class: 'lbl' }, 'Bekle (s)'), ...waitBtns.map((w) => w.el)));
+  const coolLine = h('p', { class: 'nest-line' });
   const suggest = h('button', { class: 'btn warnbtn nest-suggest', hidden: true });
   suggest.addEventListener('click', () => {
     if (suggest.dataset.orient) { app.fb?.press(); app.setNest({ orient: Number(suggest.dataset.orient) }); refresh(); }
@@ -146,7 +195,7 @@ export function renderNestTab(root, app) {
   const cornerWarn = h('p', { class: 'warnbox', hidden: true });
   const problem = h('p', { class: 'errbox', hidden: true });
 
-  root.append(h('div', { class: 'nest' }, countRow, smallRow, cornerRow, orientRow, suggest, maxLine, angleLine, cornerWarn, problem));
+  root.append(h('div', { class: 'nest' }, countRow, smallRow, cornerRow, orientRow, layoutRow, suggest, maxLine, angleLine, cornerWarn, problem, coolBox, coolLine));
 
   // force: odaktaki kutu da yeniden yazılır
   function refresh(force = false) {
@@ -156,10 +205,18 @@ export function renderNestTab(root, app) {
     }
     for (const c of cornerBtns) c.el.classList.toggle('on', c.code === n.corner);
     for (const o of orientBtns) o.el.classList.toggle('on', o.deg === n.orient);
+    for (const o of layoutBtns) o.el.classList.toggle('on', o.code === (n.layout ?? 'grid'));
+    for (const o of orderBtns) o.el.classList.toggle('on', o.code === n.order);
+    for (const w of waitBtns) w.el.classList.toggle('on', w.s === n.waitSec);
+    const many = n.count >= 2;
+    coolBox.hidden = !many;
+    coolLine.textContent = coolText(n);
+    coolLine.hidden = !many;
 
     const fit = fitInfo(app.program, n, app.job);
     maxLine.textContent = fit ? `Bu saca en çok ${fit.max} tane sığar` : '';
     maxLine.hidden = !fit;
+    for (const o of layoutBtns) o.el.textContent = LAYOUT_LABELS[o.code] + (fit ? ' · ' + fit.layouts[o.code] : '');
     if (fit?.other) {
       suggest.dataset.orient = String(fit.other.orient);
       suggest.textContent = `${fit.other.orient}° çevirince ${fit.other.max} tane sığar`;
@@ -178,7 +235,8 @@ export function renderNestTab(root, app) {
 
     const busy = app.busy;
     for (const f of fields) f.el.disabled = busy;
-    for (const b of [minus, plus, suggest, ...cornerBtns.map((c) => c.el), ...orientBtns.map((o) => o.el)]) b.disabled = busy;
+    for (const b of [minus, plus, suggest, ...cornerBtns.map((c) => c.el), ...orientBtns.map((o) => o.el), ...layoutBtns.map((o) => o.el),
+      ...orderBtns.map((o) => o.el), ...waitBtns.map((w) => w.el)]) b.disabled = busy;
   }
 
   const onChange = () => refresh(false);

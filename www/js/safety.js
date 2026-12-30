@@ -16,6 +16,27 @@ export function allowedActions(state, connected) {
 // DUR'da gönderilecek gerçek zamanlı baytlar. '!' (ilerlemeyi durdur) yalnızca bir
 // program çalışırken gönderilir: Idle'da '!' makineyi Hold'a sokar ve kilitler.
 // 0x85 (jog iptali) her durumda zararsızdır.
+// Torcu kapatan satır. Bu makinede kesim dosyaları torcu hep 'M3 S0' ile kapatır (Relay: S0 = %0);
+// 19 Aralık'ta 'M5' ok aldığı halde ark sönmedi (neden ölçülmedi), bu yüzden kapatmada 'M3 S0' kullanılır.
+export const TORCH_OFF_LINE = 'M3 S0';
+
+// DUR'da iş yokken de torç kapatılır; kart satır kabul ediyorsa (boşta ya da jog iptalinden hemen sonra)
+export function torchOffOnStop(state) {
+  return state === 'Idle' || state === 'Jog';
+}
+
+// '[MSG:Machine: ...]' satırının metni ('Machine: CNC Plazma - Halim') → makine adı; değilse null
+export function boardNameOf(msgText) {
+  const m = /^Machine:\s*(.+)$/.exec(String(msgText ?? '').trim());
+  return m ? m[1].trim() : null;
+}
+
+// FluidNC çökmeden (panic) sonra config.yaml'ı yüklemeden açılır: makine adı 'Default (Test Drive)' olur,
+// motor / Home / röle tanımsızdır; kart her komuta 'ok' der ama hiçbir şey hareket etmez.
+export function isNoConfig(boardName) {
+  return /Default\s*\(Test Drive\)/i.test(String(boardName ?? ''));
+}
+
 export function stopCommands(state) {
   return state === 'Run' ? [0x21, 0x85] : [0x85];
 }

@@ -42,6 +42,7 @@ export function stateLabel(session) {
   if (!session.connected) return session.connecting ? 'BAĞLANIYOR…' : 'BAĞLI DEĞİL';
   if (!session.live) return 'CEVAP YOK';
   const st = session.status?.state;
+  if (st === 'Alarm' && session.alarmCode != null) return 'ALARM ' + session.alarmCode;
   return STATE_TR[st] ?? (st ? st.toUpperCase() : '…');
 }
 

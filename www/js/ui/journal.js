@@ -1,6 +1,7 @@
 // Defter ekranı: her kesim (tarih, dosya, sonuç, değişen değerler, süre); amper ve not düzenleme;
 // "Bu ayarlarla tekrar kes" (aynı adlı dosya depoda varsa açar ve ayar değişikliklerini uygular).
-import { h, toast, askForm } from './dom.js';
+import { h, toast, askForm, askConfirm } from './dom.js';
+import { eventText, eventTime } from '../job/blackbox.js';
 import { editsSummary, reasonText, fmtDuration, jobExtraText } from '../job/precheck.js';
 
 const PAGE = 40;
@@ -20,20 +21,52 @@ export function resultLabel(e) {
 
 export function renderJournal(root, app) {
   let shown = PAGE;
+  let box = false; // kara kutu görünümü açık mı
   const list = h('div', { class: 'list' });
   root.append(list);
+
+  function events() {
+    try { return app.blackbox.list(); } catch { return []; }
+  }
+
+  // Kara kutu: kart olayları (kopma, yeniden başlama, çökme izi, alarm), yeni üstte
+  function drawBox() {
+    const all = events();
+    const rows = [h('div', { class: 'jactions' },
+      h('button', { class: 'btn', onclick: () => { app.fb?.press(); box = false; draw(); } }, '‹ Kesimler'),
+      h('button', { class: 'btn', disabled: !all.length, onclick: clearBox }, 'Temizle'))];
+    if (!all.length) rows.push(h('p', { class: 'empty' }, 'Kara kutu boş: bağlantı kopması, kartın yeniden başlaması ve alarmlar burada saatiyle kaydedilir.'));
+    for (const e of all.slice(0, 200)) {
+      const [title, detail, cls] = eventText(e);
+      rows.push(h('div', { class: 'jentry' },
+        h('div', { class: 'jhead' },
+          h('span', { class: 'row-title' }, title),
+          h('span', { class: 'pill ' + (cls || 'off') }, eventTime(e.t))),
+        detail ? h('span', { class: 'small' }, detail) : null));
+    }
+    list.replaceChildren(...rows);
+  }
+
+  async function clearBox() {
+    app.fb?.press();
+    if (!(await askConfirm('Kara kutu', 'Bütün olay kayıtları silinsin mi?', 'Sil', true))) return;
+    app.blackbox.clear();
+    draw();
+  }
 
   function entries() {
     try { return app.journal.list(); } catch { return []; }
   }
 
   function draw() {
+    if (box) { drawBox(); return; }
     const all = entries();
+    const toBox = h('button', { class: 'btn wide', onclick: () => { app.fb?.press(); box = true; draw(); } }, `Kara kutu: kart olayları (${events().length})`);
     if (!all.length) {
-      list.replaceChildren(h('p', { class: 'empty' }, 'Defter boş: her kesim burada kaydedilir.'));
+      list.replaceChildren(toBox, h('p', { class: 'empty' }, 'Defter boş: her kesim burada kaydedilir.'));
       return;
     }
-    const rows = all.slice(0, shown).map((e) => {
+    const rows = [toBox, ...all.slice(0, shown).map((e) => {
       const [rt, rc] = resultLabel(e);
       const dur = Number.isFinite(e.endedAt) && Number.isFinite(e.startedAt) ? fmtDuration((e.endedAt - e.startedAt) / 1000) : null;
       const info = [when(e.startedAt), dur].filter(Boolean).join(' · ');
@@ -49,7 +82,7 @@ export function renderJournal(root, app) {
         h('div', { class: 'jactions' },
           h('button', { class: 'btn', onclick: () => editNote(e) }, 'Amper / not'),
           h('button', { class: 'btn primary', disabled: app.busy, onclick: () => again(e) }, 'Bu ayarlarla tekrar kes')));
-    });
+    })];
     if (all.length > shown) {
       rows.push(h('button', { class: 'btn wide', onclick: () => { shown += PAGE; draw(); } }, `Daha eski kayıtlar (${all.length - shown})`));
     }
@@ -92,8 +125,11 @@ export function renderJournal(root, app) {
   }
 
   const onChange = () => draw();
+  // kara kutu olayı: yalnız kara kutu görünümü açıkken yeniden çizilir (kesim listesi boşuna yenilenmez)
+  const onBox = () => { if (box) draw(); };
   app.addEventListener('journal', onChange);
   app.addEventListener('busy', onChange);
+  app.addEventListener('blackbox', onBox);
   draw();
-  return () => { app.removeEventListener('journal', onChange); app.removeEventListener('busy', onChange); };
+  return () => { app.removeEventListener('journal', onChange); app.removeEventListener('busy', onChange); app.removeEventListener('blackbox', onBox); };
 }

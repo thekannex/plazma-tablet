@@ -15,3 +15,7 @@ test('runCommand ve sabitler', () => {
   assert.equal(RESUME_FILE, 'tablet-devam.nc');
   assert.equal(HASH_CMD, null);
 });
+
+test('$SD/List: FluidNC 4.1.1 biçimi (boşluklu ad, klasör içi dosya)', () => assert.deepEqual(
+  parseSdList(['[FILE: a b.nc|SIZE:10]', '[DIR:alt]', '[FILE:  y.nc|SIZE:12]', '[FILE: son.nc|SIZE:3]', '[/sd Free:1 Used:2 Total:3']),
+  [{ name: 'a b.nc', size: 10 }, { name: 'alt/y.nc', size: 12 }, { name: 'son.nc', size: 3 }]));

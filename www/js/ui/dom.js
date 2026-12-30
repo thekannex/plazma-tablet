@@ -1,4 +1,5 @@
 // Küçük DOM yardımcıları ve diyaloglar (<dialog> öğesiyle).
+import { attachKeypad, closeKeypad } from './keypad.js';
 
 export function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
@@ -32,6 +33,7 @@ export function toast(msg, kind = '') {
 // Diyaloglar bilerek modal DEĞİL: showModal() sayfanın geri kalanını (DUR tuşu dahil)
 // tıklanamaz yapar. Kendi arka perdemiz var; DUR tuşu perdenin üstünde kalır.
 export function closeDialogs() {
+  closeKeypad();
   document.querySelectorAll('dialog.dlg').forEach((d) => d.close());
 }
 
@@ -48,17 +50,20 @@ function openDialog(build) {
       dlg.remove(); backdrop.remove(); resolve(result);
     };
     const close = (v) => { result = v; try { dlg.close(); } catch { /* yok say */ } finish(); };
-    backdrop.addEventListener('click', () => close(null));
+    // Pencereyi açan dokunuşun 'click'i yeni eklenen arka plana düşebilir (pressable 'pointerup'ta açar:
+    // onaylı makro penceresi açılır açılmaz kapanıyordu). İlk anlardaki arka plan tıklaması yok sayılır.
+    const openedAt = Date.now();
+    backdrop.addEventListener('click', () => { if (Date.now() - openedAt > 400) close(null); });
     dlg.append(...build(close));
     dlg.addEventListener('close', finish); // Esc ile kapanma
     document.body.append(backdrop, dlg);
     dlg.show();
-    dlg.querySelector('input, textarea')?.focus();
+    // ilk alana kendiliğinden odaklanılmaz: tablette klavye istenmeden açılırdı
   });
 }
 
 // fields: [{ name, label, value, type, placeholder, inputmode }]
-export function askForm({ title, fields, okText = 'Kaydet', extra }) {
+export function askForm({ title, text, fields, okText = 'Kaydet', extra }) {
   return openDialog((close) => {
     const inputs = {};
     const err = h('p', { class: 'dlg-err' });
@@ -73,11 +78,18 @@ export function askForm({ title, fields, okText = 'Kaydet', extra }) {
       },
     },
     h('h2', {}, title),
+    text ? h('p', {}, text) : null,
     ...fields.map((f) => {
       const el = f.type === 'textarea'
-        ? h('textarea', { name: f.name, rows: 8, placeholder: f.placeholder, spellcheck: 'false', autocapitalize: 'characters' })
+        ? h('textarea', { name: f.name, rows: 4, placeholder: f.placeholder, spellcheck: 'false', autocapitalize: 'characters' })
         : h('input', { name: f.name, type: f.type || 'text', placeholder: f.placeholder, inputmode: f.inputmode, autocomplete: 'off' });
       el.value = f.value ?? '';
+      const num = f.inputmode === 'decimal' || f.inputmode === 'numeric' || f.inputmode === 'ip';
+      attachKeypad(el, {
+        kind: num ? 'number' : 'text', label: f.label, decimal: f.inputmode !== 'numeric', negative: !!f.negative,
+        ip: f.inputmode === 'ip',
+        multiline: f.type === 'textarea',
+      });
       el.addEventListener('input', () => { err.textContent = ''; });
       inputs[f.name] = el;
       return h('label', {}, h('span', {}, f.label), el);

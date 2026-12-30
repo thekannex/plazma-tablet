@@ -88,6 +88,16 @@ export function formatNumber(n) {
   return s;
 }
 
+// Dosyadaki kafa ofseti (prob sonrası G10 L20 Z) makinenin değerinden farklıysa onu makinenin değerine çeviren
+// düzenleme: { headOffset: { '-3': -2 } }. Fark yoksa ya da değer geçersizse edits aynen döner.
+export function withMachineHeadOffset(text, program, edits, value) {
+  if (!Number.isFinite(value)) return edits;
+  const map = {};
+  for (const g of findParams(text, program).groups.headOffset) if (g.value !== value) map[String(g.value)] = value;
+  if (!Object.keys(map).length) return edits;
+  return { ...edits, headOffset: { ...map, ...(edits?.headOffset ?? {}) } };
+}
+
 export function applyParams(text, program, edits) {
   const { groups } = findParams(text, program);
   const pct = edits && typeof edits.cutFeedPercent === 'number' ? edits.cutFeedPercent : null;

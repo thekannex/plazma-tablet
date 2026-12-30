@@ -2,7 +2,7 @@
 // Metin → metin, DOM'suz saf modül; hiçbir koşulda hata fırlatmaz (hata `error` alanına yazılır).
 import { interpret } from '../gcode/interp.js';
 import { findParams } from '../gcode/params.js';
-import { buildNest, nestBlockReason, partBounds, planGrid } from '../gcode/nest.js';
+import { buildNest, nestBlockReason, layoutCells } from '../gcode/nest.js';
 import { rotateJob } from '../gcode/rotate.js';
 
 export const DEFAULT_SAFE_Z = 10; // dosyada güvenli yükseklik yoksa (mm)
@@ -16,7 +16,8 @@ function safeZOf(text, program) {
   return DEFAULT_SAFE_Z;
 }
 
-// text: ayarlar uygulanmış (düzenlenmiş) metin. nest: { count, gap, margin, sheetW, sheetH, corner, orient }.
+// text: ayarlar uygulanmış (düzenlenmiş) metin. nest: { count, gap, margin, sheetW, sheetH, corner, orient, layout?: 'grid'|'flip'|'stagger',
+// order?: 'plain'|'skip', waitSec?: s } (order/waitSec: soğutmalı kesim, yalnız adet >= 2).
 // deg: sac açısı (derece, sayı; 0 = yok).
 // → { text, program, count, max, fits, blocked, error }
 //   blocked: dizilim bu dosyada yapılamaz nedeni (yalnız adet >= 2); error: hesap hatası / sığmama.
@@ -36,18 +37,13 @@ export function buildJob({ text, nest, deg = 0 }) {
       const reason = nestBlockReason(text, res.program);
       if (reason) { res.blocked = reason; return res; }
       const { gap, margin, sheetW, sheetH, corner, orient } = nest;
-      const b = partBounds(res.program) || res.program.bounds;
-      if (!b) { res.error = 'Dosyada kesilecek XY hareketi yok'; return res; }
-      const w = b.max[0] - b.min[0];
-      const h = b.max[1] - b.min[1];
-      const plan = planGrid({
-        partW: orient === 90 ? h : w, partH: orient === 90 ? w : h, sheetW, sheetH, gap, margin, count,
-      });
-      res.max = plan.max;
-      res.fits = plan.fits;
-      if (!plan.fits) { res.error = 'Saca en çok ' + plan.max + ' adet sığar'; return res; }
+      const layout = nest.layout ?? 'grid';
+      res.max = layoutCells(res.program, { gap, margin, sheetW, sheetH, corner, orient, layout }).length;
+      res.fits = count <= res.max;
+      if (!res.fits) { res.error = 'Saca en çok ' + res.max + ' adet sığar'; return res; }
       t = buildNest(text, res.program, {
-        count, gap, margin, sheetW, sheetH, corner, orient, safeZ: safeZOf(text, res.program),
+        count, gap, margin, sheetW, sheetH, corner, orient, layout, safeZ: safeZOf(text, res.program),
+        order: nest.order, waitSec: nest.waitSec, // soğutmalı kesim
       }).text;
     }
     if (deg) {

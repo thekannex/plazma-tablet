@@ -1,9 +1,10 @@
 // Sıfır sekmesi: sıfır köşesi bilgisi, konum, jog paneli (El Terminali'ndeki gibi: adım 0.1/1/10/100,
 // basılı tutunca sürekli), "X-Y burası sıfır", "Z burası sıfır", Home, Kilit aç, "Çevresini dolaş",
 // makrolar. Kesim yürütücü meşgulken (yükleme, kesim) jog ve komut tuşları kilitlidir.
-import { h, toast, askConfirm } from './dom.js';
+import { h, toast, askConfirm, askChoice, askForm, pressable } from './dom.js';
+import { newId, missingDefaults } from '../store.js';
 import { JogKeyPress } from '../jog/keypress.js';
-import { parseMacroLines, needsConfirm } from '../macros/macros.js';
+import { parseMacroLines, needsConfirm, validateMacro, upsertMacro, removeMacro } from '../macros/macros.js';
 import { ICON, stateLabel } from './common.js';
 import { interpret } from '../gcode/interp.js';
 import { findParams, formatNumber } from '../gcode/params.js';
@@ -259,11 +260,78 @@ export function renderZeroTab(root, app) {
     const sig = JSON.stringify([list, macroRunning, locked]);
     if (sig === macroSig) return;
     macroSig = sig;
-    grid.replaceChildren(...list.map((mc) => h('button', {
+    grid.replaceChildren(...list.map((mc) => pressable(h('button', {
       class: 'macro' + (needsConfirm(mc.gcode) ? ' torch' : '') + (locked ? ' locked' : '') + (macroRunning === mc.id ? ' running' : ''),
-      onclick: () => runMacro(mc),
-    }, macroRunning === mc.id ? 'Çalışıyor…' : mc.name)));
+    }, macroRunning === mc.id ? 'Çalışıyor…' : mc.name), { onTap: () => runMacro(mc), onLong: () => manageMacro(mc) })));
+    const noEdit = app.busy || s.macroRunner.running;
+    addBtn.disabled = noEdit;
+    restoreBtn.disabled = noEdit || !missingDefaults(list).length;
   }
+
+  // --- makro ekle / düzelt / sil (kesim ya da makro sürerken kapalı) ---
+  const editable = () => {
+    if (app.busy || s.macroRunner.running) { app.fb.error(); toast('Kesim ya da komut sürerken makro düzenlenmez', 'err'); return false; }
+    return true;
+  };
+  function saveMacros(list) {
+    try { app.store.saveMacros(list); } catch (e) { toast(e.message, 'err'); return false; }
+    macroSig = '';
+    drawMacros();
+    return true;
+  }
+  // Form hatalıysa aynı yazıyla yeniden açılır; vazgeçilirse null
+  async function macroForm(start, title) {
+    let v = { name: start?.name ?? '', gcode: start?.gcode ?? '' };
+    for (;;) {
+      const got = await askForm({
+        title,
+        fields: [
+          { name: 'name', label: 'Tuşta yazacak ad', value: v.name },
+          { name: 'gcode', label: 'G-code (her komut ayrı satır)', value: v.gcode, type: 'textarea' },
+        ],
+      });
+      if (!got) return null;
+      v = got;
+      const m = { id: start?.id ?? newId(), name: got.name.trim(), gcode: got.gcode.trim() };
+      const err = validateMacro(m);
+      if (err) { toast(err, 'err'); continue; }
+      return m;
+    }
+  }
+  async function addMacro() {
+    if (!editable()) return;
+    app.fb.press();
+    const m = await macroForm(null, 'Yeni makro');
+    if (m && saveMacros(upsertMacro(app.store.macros(), m))) toast(`"${m.name}" eklendi`, 'ok');
+  }
+  async function manageMacro(mc) {
+    if (!editable()) return;
+    app.fb.press();
+    const act = await askChoice(mc.name, [
+      { label: 'Düzelt', value: 'edit' },
+      { label: 'Sil', value: 'del', danger: true },
+    ], mc.gcode);
+    if (act === 'edit') {
+      const m = await macroForm(mc, 'Makroyu düzelt');
+      if (m && saveMacros(upsertMacro(app.store.macros(), m))) toast('Kaydedildi', 'ok');
+    } else if (act === 'del') {
+      if (await askConfirm('Makro silinsin mi?', `"${mc.name}" silinecek. Hazır makrolar silinirse "Hazır makroları geri getir" ile geri gelir.`, 'Sil', true)) {
+        saveMacros(removeMacro(app.store.macros(), mc.id));
+      }
+    }
+  }
+  async function restoreDefaults() {
+    if (!editable()) return;
+    app.fb.press();
+    const miss = missingDefaults(app.store.macros());
+    if (!miss.length) return;
+    if (!(await askConfirm('Hazır makrolar eklensin mi?', miss.map((m) => '• ' + m.name).join('\n'), 'Ekle'))) return;
+    if (saveMacros([...app.store.macros(), ...miss])) toast(`${miss.length} makro eklendi`, 'ok');
+  }
+  const addBtn = h('button', { class: 'btn', onclick: () => addMacro() }, '+ Makro ekle');
+  const restoreBtn = h('button', { class: 'btn', onclick: () => restoreDefaults() }, 'Hazır makroları geri getir');
+  const macroTools = h('div', { class: 'macro-tools' }, addBtn, restoreBtn);
+  const macroHint = h('p', { class: 'muted macro-hint' }, 'Düzeltmek ya da silmek için makroya uzun basın.');
   async function runMacro(mc) {
     if (!can('macro')) { app.fb.error(); toast(reason(), 'err'); return; }
     app.fb.press();
@@ -299,6 +367,8 @@ export function renderZeroTab(root, app) {
     h('div', { class: 'btngrid' }, cornerBtn, edgeBtn, resetBtn, keepBtn),
     h('h3', {}, 'Makrolar'),
     grid,
+    macroHint,
+    macroTools,
   );
   tourBtn.classList.add('wide');
 

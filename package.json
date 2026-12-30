@@ -6,13 +6,16 @@
   "description": "FluidNC plazma kesim makinesi için Android tablet programı (USB)",
   "scripts": {
     "test": "node --test \"tests/**/*.test.mjs\"",
-    "serve": "node tools/serve.cjs"
+    "serve": "node tools/serve.cjs",
+    "kart": "node tools/build-kart.mjs"
   },
   "dependencies": {
     "@capacitor/android": "6.2.4",
     "@capacitor/core": "6.2.4"
   },
   "devDependencies": {
-    "@capacitor/cli": "6.2.4"
+    "@capacitor/cli": "6.2.4",
+    "esbuild": "^0.25.12",
+    "ws": "^8.23.4"
   }
 }

@@ -157,7 +157,8 @@ test('estimateTimes: delik testi dosyasında makul toplam süre', () => {
 });
 
 test('reasonText ve fmtDuration', () => {
-  assert.equal(reasonText('usb'), 'USB bağlantısı koptu');
+  assert.equal(reasonText('usb'), 'Makineyle bağlantı koptu');
+  assert.equal(reasonText('power'), 'Elektrik kesildi, kart yeniden açıldı');
   assert.equal(reasonText('reset'), 'Kart sıfırlandı (THC ya da başka kanal)');
   assert.equal(reasonText('pause'), 'Duraklatıldı');
   assert.equal(reasonText('stop'), "DUR'a basıldı");
@@ -307,4 +308,18 @@ test('precheck: açı unknown iken bağlı değilse "bağlantı bekleniyor"', ()
   assert.equal(item(off, 'angle').text, 'Sac açısı: bağlantı bekleniyor');
   const on = precheck({ ...okInput(), angle: { state: 'unknown', deg: 1 } });
   assert.equal(item(on, 'angle').text, 'Sac açısı: iş sıfırı okunuyor');
+});
+
+test('jobPill: yarım kalan kuru kesimde etiket yok; gerçek kesimde YARIM KALDI dokunulabilir', async () => {
+  const { jobPill } = await import('../www/js/job/precheck.js');
+  const real = { state: 'interrupted', log: { entry: { meta: {} } } };
+  const dry = { state: 'interrupted', log: { entry: { meta: { dryRun: true } } } };
+  assert.deepEqual(jobPill(real), { text: 'YARIM KALDI', cls: 'err', tap: true });
+  assert.equal(jobPill(dry).text, '');
+  assert.equal(jobPill({ state: 'interrupted' }).text, 'YARIM KALDI'); // kayıt okunamadıysa gerçek sayılır
+  assert.deepEqual(jobPill({ state: 'running', linkLost: false }), { text: 'KESİYOR', cls: 'ok', tap: false });
+  assert.equal(jobPill({ state: 'running', linkLost: true }).cls, 'err');
+  assert.equal(jobPill({ state: 'uploading' }, 40).text, 'Yükleme %40');
+  for (const st of ['idle', 'done']) assert.equal(jobPill({ state: st }).text, '');
+  assert.equal(jobPill(null).text, '');
 });

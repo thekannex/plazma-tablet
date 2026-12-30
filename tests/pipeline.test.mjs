@@ -18,6 +18,15 @@ test('adet 1 ve açı 0: metin aynen', () => {
   assert.equal(j.program.contours.length, interpret(t).contours.length);
 });
 
+test('soğutmalı kesim: sıra ve bekleme işe geçer; adet 1 de yok sayılır', () => {
+  const t = read('uc-sekil.nc');
+  const j = buildJob({ text: t, nest: { ...nest, count: 3, order: 'skip', waitSec: 8 }, deg: 0 });
+  assert.equal(j.error, null);
+  assert.equal((j.text.match(/^G4 P8 /gm) || []).length, 2);
+  const one = buildJob({ text: t, nest: { ...nest, count: 1, order: 'skip', waitSec: 8 }, deg: 0 });
+  assert.equal(one.text, t);
+});
+
 test('adet 3: kontür sayısı üç katı', () => {
   const t = read('uc-sekil.nc');
   const n = interpret(t).contours.length;

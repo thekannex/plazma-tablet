@@ -59,3 +59,26 @@ test('pause (feed hold) only while running or jogging', () => {
   assert.equal(allowedActions('Idle', true).pause, false);
   assert.equal(allowedActions('Run', false).pause, false);
 });
+
+test('torç kapatma satırı M3 S0; DUR iş yokken yalnız boşta / jogda gönderir', async () => {
+  const { TORCH_OFF_LINE, torchOffOnStop } = await import('../www/js/safety.js');
+  const { needsConfirm } = await import('../www/js/macros/macros.js');
+  assert.equal(TORCH_OFF_LINE, 'M3 S0');
+  assert.equal(needsConfirm(TORCH_OFF_LINE), false);
+  for (const on of ['M3 S1000', 'M3', 'M3S1', 'M4 S0.5', 'M3 S0 S1000', 'M3 S0\nM3 S1000']) assert.equal(needsConfirm(on), true, on);
+  for (const off of ['M3 S0', 'M3S0', 'm3 s0.0', 'M5']) assert.equal(needsConfirm(off), false, off);
+  assert.equal(torchOffOnStop('Idle'), true);
+  assert.equal(torchOffOnStop('Jog'), true);
+  for (const st of ['Run', 'Hold', 'Alarm', 'Home', null]) assert.equal(torchOffOnStop(st), false, String(st));
+});
+
+test('kart ayarsız açıldı mı: makine adı satırı ve Default (Test Drive)', async () => {
+  const { boardNameOf, isNoConfig } = await import('../www/js/safety.js');
+  assert.equal(boardNameOf('Machine: Default (Test Drive)'), 'Default (Test Drive)');
+  assert.equal(boardNameOf('Machine: CNC Plazma - Halim (PCB ULN2003 + THC Nano)'), 'CNC Plazma - Halim (PCB ULN2003 + THC Nano)');
+  assert.equal(boardNameOf('ERR: Setting disabled'), null);
+  assert.equal(boardNameOf(null), null);
+  assert.equal(isNoConfig('Default (Test Drive)'), true);
+  assert.equal(isNoConfig('CNC Plazma - Halim (PCB ULN2003 + THC Nano)'), false);
+  assert.equal(isNoConfig(null), false);
+});

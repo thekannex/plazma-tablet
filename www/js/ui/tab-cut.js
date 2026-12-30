@@ -2,7 +2,7 @@
 // kesim sürerken ilerleme (SD %), geçen / kalan süre, canlı hız (−10 / %100 / +10), Duraklat.
 // DUR alt şeritte her zaman var. Ekranı uyanık tutma keep-awake.js'te; defter kaydı resume-dialog.js'teki
 // attachJobHooks'ta (sekme açık olmasa da çalışsın diye).
-import { h, toast, askConfirm } from './dom.js';
+import { h, toast, askConfirm, askForm } from './dom.js';
 import { interpret } from '../gcode/interp.js';
 import { isRecognized } from '../gcode/params.js';
 import {
@@ -182,7 +182,7 @@ export function renderCutTab(root, app) {
     if (r.state === 'uploading') stText = "SD karta yükleniyor…";
     else if (r.state === 'starting') stText = 'Başlatılıyor…';
     else if (r.state === 'pausing') stText = 'Duruyor, torç sönüyor…';
-    else stText = r.linkLost ? 'USB koptu, yeniden bağlanılıyor…' : isDry(r) ? 'Kuru kesim: torç kapalı, yolu geziyor' : 'Kesiyor';
+    else stText = r.linkLost ? 'Bağlantı koptu, yeniden bağlanılıyor…' : isDry(r) ? 'Kuru kesim: torç kapalı, dosya olduğu gibi çalışıyor' : 'Kesiyor';
     pg.state.textContent = stText;
     pg.state.className = 'pg-state' + (r.linkLost ? ' err' : '');
     const p = sd ?? 0;
@@ -219,7 +219,7 @@ export function renderCutTab(root, app) {
     try { await dryFlow(); } finally { confirming = false; }
   }
 
-  // Kuru kesim: karta gidecek işin (ayarlar + adet + sac açısı) torçsuz, güvenli yükseklikteki kopyası
+  // Kuru kesim: karta gidecek işin (ayarlar + adet + sac açısı) yalnız torcu açmayan kopyası
   async function dryFlow() {
     app.flushJob();
     const problem = jobProblem(app.job);
@@ -227,16 +227,15 @@ export function renderCutTab(root, app) {
     if (!allOk(precheckFor(app))) { app.fb.error(); toast('Ön kontroller geçmedi', 'err'); return; }
     app.fb.press();
     const jobText = app.jobText();
-    const safeZ = safeZOf(app);
-    let text, program;
-    try {
-      text = dryRunText(jobText, interpret(jobText), safeZ);
-      program = interpret(text);
-    } catch (e) { app.fb.error(); toast(e.message, 'err'); return; }
     const count = app.job?.count ?? 1;
     const angle = app.sheetDeg;
+    let text, program;
+    try {
+      text = dryRunText(jobText);
+      program = interpret(text);
+    } catch (e) { app.fb.error(); toast(e.message, 'err'); return; }
     const ok = await askConfirm('Kuru kesim başlasın mı?',
-      `${jobSummaryText(app.file.name, count, angle)}\n\nTorç açılmaz, prob yapılmaz. Torç iş sıfırına göre Z${formatNumber(safeZ)} yükseklikte kalır ve kesim yolunu dosyadaki hızla gezer.\nZ sıfırının sacın üstünde olduğundan emin olun.`, 'Kuru kesim');
+      `${jobSummaryText(app.file.name, count, angle)}\n\nDosya olduğu gibi çalışır: prob yapılır, torç delme ve kesim yüksekliğine iner, giriş yolu ve hızlar aynıdır. Yalnız torç açılmaz.\nTorç saca çok yakın gezer: sac düz ve üstü boş olmalı.`, 'Kuru kesim');
     if (!ok) return;
     app.flushJob();
     if (jobProblem(app.job) || app.jobText() !== jobText) { app.fb.error(); toast('İş değişti; kuru kesim başlatılmadı', 'err'); return; }
@@ -262,7 +261,7 @@ export function renderCutTab(root, app) {
     const count = app.job?.count ?? 1;
     const angle = app.sheetDeg;
     const ok = await askConfirm('Kesim başlasın mı?',
-      `${jobSummaryText(app.file.name, count, angle)}\n${ch ? editsSummary(app.edits) : 'Ayar değişikliği yok'}\n\nTorç açılacak. Sacın ve torcun hazır olduğundan emin olun.`, 'Başlat');
+      `${jobSummaryText(app.file.name, count, angle)}\n${ch ? editsSummary(app.edits) : 'Ayar değişikliği yok'}${app.appliedRecipe ? `\nGüç kaynağı: ${formatNumber(app.appliedRecipe.amps)} A · reçete: ${app.appliedRecipe.name}` : ''}\n\nTorç açılacak. Sacın ve torcun hazır olduğundan emin olun.`, 'Başlat');
     if (!ok) return;
     // onay penceresi açıkken durum değişmiş olabilir
     app.flushJob();
@@ -271,7 +270,7 @@ export function renderCutTab(root, app) {
     if (app.jobText() !== text) { app.fb.error(); toast('İş değişti; kesim başlatılmadı', 'err'); return; }
     if (app.busy || !allOk(precheckFor(app))) { app.fb.error(); toast('Makine durumu değişti; kesim başlatılmadı', 'err'); return; }
     try {
-      await r.start({ fileName: app.file.name, text, program, meta: { edits: app.edits, nest: { count }, angle } });
+      await r.start({ fileName: app.file.name, text, program, meta: { edits: app.edits, nest: { count }, angle, ...(app.thcCal && count === 1 ? { thcCal: { ...app.thcCal } } : {}) } });
     } catch (e) {
       app.fb.error();
       toast(e.message || 'Kesim başlatılamadı', 'err');

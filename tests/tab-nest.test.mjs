@@ -111,3 +111,39 @@ test('pickLabels: seyrek hepsi, sık olanda ilk + son + aralıklılar', () => {
     assert.ok(Math.abs(dense[idx[a]][0] - dense[idx[b]][0]) >= 32);
   }
 });
+
+import { coolText, WAIT_CHOICES } from '../www/js/ui/tab-nest.js';
+
+test('coolText: soğutmalı kesim açıklaması', () => {
+  assert.deepEqual(WAIT_CHOICES, [0, 5, 10, 20, 30]);
+  assert.equal(coolText({ count: 5, order: 'plain', waitSec: 0 }), 'Kopyalar yan yana sırayla kesilir, arada beklenmez.');
+  assert.equal(coolText({ count: 5, order: 'skip', waitSec: 0 }),
+    'Kopyalar birer atlanarak kesilir (çizimdeki numaralar kesim sırası).');
+  assert.equal(coolText({ count: 5, order: 'skip', waitSec: 10 }),
+    'Kopyalar birer atlanarak kesilir (çizimdeki numaralar kesim sırası); her kopyadan sonra 10 s beklenir (toplam 40 s).');
+  assert.equal(coolText({ count: 21, order: 'plain', waitSec: 20 }),
+    'Kopyalar yan yana sırayla kesilir; her kopyadan sonra 20 s beklenir (toplam 6 dk 40 s).');
+  assert.equal(coolText({ count: 4, order: 'plain', waitSec: 30 }),
+    'Kopyalar yan yana sırayla kesilir; her kopyadan sonra 30 s beklenir (toplam 1 dk 30 s).');
+});
+
+test('copyLabels: atlayarak sırada numaralar kesim sırasını gösterir', () => {
+  const t = readFileSync(new URL('./fixtures/uc-sekil.nc', import.meta.url), 'utf8');
+  const nest = { count: 5, gap: 10, margin: 10, sheetW: 1000, sheetH: 60, corner: 'fl', orient: 0 };
+  const plain = copyLabels(buildJob({ text: t, nest, deg: 0 }));
+  const skip = copyLabels(buildJob({ text: t, nest: { ...nest, order: 'skip' }, deg: 0 }));
+  assert.deepEqual(skip.map((l) => l.text), ['1', '2', '3', '4', '5']);
+  // 2 numara, düz sıradaki 3. kopyanın yerinde
+  assert.deepEqual(skip[1].xy, plain[2].xy);
+  assert.deepEqual(skip[3].xy, plain[1].xy);
+});
+
+test('fitInfo: her düzende kaç parça sığdığını verir; seçili düzenin sayısı max olur', () => {
+  const tri = 'G21 G90\nG0 Z10\nG0 X0 Y0\nM3 S1000\nG1 X100 Y0 F2000\nG1 X0 Y80\nG1 X0 Y0\nM5\nG0 Z10\nM30\n';
+  const program = interpret(tri);
+  const f = fitInfo(program, nestOf({ sheetW: 1000, sheetH: 1000 }), null);
+  assert.ok(f.layouts.flip > f.layouts.grid, JSON.stringify(f.layouts));
+  assert.equal(f.max, f.layouts.grid);
+  const g = fitInfo(program, nestOf({ sheetW: 1000, sheetH: 1000, layout: 'flip' }), null);
+  assert.equal(g.max, f.layouts.flip);
+});

@@ -1,6 +1,6 @@
 // Sahte FluidNC seri cihazı: Node testlerinde ve tarayıcıda (?fake=1) kullanılır (Node içe aktarımı yok).
 // UsbConnection'ın taşıyıcı arayüzünü sağlar: open, write, close, onData, onDetach.
-// Benzetilen: durum raporu, ok, $J, $H, $X, G10 L20, G10 L2, $SD/List, $SD/Show, $SD/Run, $Xmodem/Receive,
+// Benzetilen: durum raporu, ok, $J, $H ($HZ gibi tek eksen dahil), $X, G10 L20, G10 L2, $SD/List, $SD/Show, $SD/Run, $Xmodem/Receive,
 // gerçek zamanlı baytlar (? ! ~ 0x18 0x85 0x90 0x91 0x92).
 
 const SOH = 0x01, EOT = 0x04, ACK = 0x06, NAK = 0x15, CAN = 0x18, CRC_REQ = 0x43;
@@ -58,12 +58,16 @@ export class FakeSerial {
     this.lines = [];              // alınan komut satırları (test için)
     // Test ayarları
     this.okAfterUpload = true;    // EOT ACK'iyle aynı parçada 'ok'
+    this.deferRunAck = true;      // FluidNC 4.1.1: $SD/Run'ın 'ok'u iş bitince gelir (false: hemen)
+    this._ackOwed = false;
     this.answerSdList = true;
     this.answerSdShow = true;     // false: $SD/Show tanınmaz (error:3)
     this.showDropLine = null;     // $SD/Show çıktısında yutulacak satır (test)
     // Gerçek FluidNC gibi: hareket sürerken (Run, Hold:1, Jog, Home) 0x18 → ALARM:3, konum kaybı.
     // Varsayılan kapalı (eski testler sıfırlamadan sonra Idle bekler).
     this.alarmOnReset = false;
+    this.critical = false;        // alarm 1/2/13: gerçek kart gibi sıfırlanana dek $X ve $H işe yaramaz
+    this.pins = '';               // durum raporundaki Pn alanı (ör. 'PXYZ')
     // WCO alanı: null → her raporda (eski davranış); N → N raporda bir ve her değişiklikten sonra (gerçek FluidNC gibi)
     this.wcoEvery = null;
     this.sendWco = true;          // false: WCO hiç gönderilmez (test)
@@ -71,6 +75,9 @@ export class FakeSerial {
     this._reports = 0;
     // SD işindeki G38.x probunun bittiği makine Z'si: sayı ya da sırayla kullanılan dizi
     this.probeZ = -40;
+    // Son prob sonucu: yalnız bellekte; elektrik kesilince silinir (bkz. powerCycle)
+    this.probeOk = false;
+    this._prb = [0, 0, 0];
     // Okunabilen kart ayarları ('$/axes/x/max_travel_mm' → '1750.000'); boşsa yalnız 'ok' (eski davranış)
     this.settings = {};
     // SD işinde satır başına süre (tarayıcıda denemek için uzatılabilir)
@@ -140,8 +147,25 @@ export class FakeSerial {
   // Alarm (ör. sınır anahtarı): iş durur, ALARM:<kod>
   alarm(code = 1) {
     this._stopJob();
+    this.critical = [1, 2, 13].includes(code);
     this._setState('Alarm');
     this._say('ALARM:' + code);
+  }
+
+  _prbLine() { return `[PRB:${f3(this._prb)}:${this.probeOk ? 1 : 0}]`; }
+
+  // Elektrik kesilip geldi: iş ve konum gider, prob kaydı silinir, kart Home bekler. Hat da kopar
+  // (USB: detach, ağ: istemci kapanır); iş sıfırı (WCO) kalıcı hafızada olduğundan durur.
+  powerCycle() {
+    if (this.job) clearTimeout(this.job.timer);
+    this.job = null;
+    this._ackOwed = false;
+    this._line = [];
+    this._out = [];
+    this.mpos = [0, 0, 0];
+    this.probeOk = false;
+    this._prb = [0, 0, 0];
+    this._setState('Alarm');
   }
 
   // Bu hattın dışından (THC Nano uart1'den) gelen yumuşak sıfırlama
@@ -247,7 +271,9 @@ export class FakeSerial {
     this._reports++;
     this._wcoDirty = false;
     let r = `<${st}|MPos:${f3(this.mpos)}|FS:0,0${withWco ? '|WCO:' + f3(this.wco) : ''}|Ov:${this.feedOv},100,100`;
-    if (this.job) r += `|SD:${this._jobPercent().toFixed(2)},${SD_PREFIX}${this.job.name}`;
+    if (this.pins) r += `|Pn:${this.pins}`;
+    // hideSd: kart dosyayı sonuna kadar okuyup kapattı (küçük dosya), hareket sürerken SD alanı artık yok
+    if (this.job && !this.hideSd) r += `|SD:${this._jobPercent().toFixed(2)},${SD_PREFIX}${this.job.name}`;
     this._say(r + '>');
   }
 
@@ -271,8 +297,13 @@ export class FakeSerial {
       || (this.state === 'Hold' && this.subState !== 0);
     clearTimeout(this._jogTimer); clearTimeout(this._homeTimer); clearTimeout(this._holdTimer);
     this._stopJob();
+    this._prb = [0, 0, 0]; // FluidNC konumu siler ama başarı işareti (:1) kalır
     this._line = [];
-    if (this.alarmOnReset && moving) {
+    if (this.critical) {
+      this.critical = false;
+      this._setState('Alarm');
+      this._say('ALARM:14');
+    } else if (this.alarmOnReset && moving) {
       this._setState('Alarm');
       this._say('ALARM:3');
     } else this._setState('Idle');
@@ -295,7 +326,7 @@ export class FakeSerial {
     }
     if (up === '$SD/LIST') {
       if (!this.answerSdList) return;
-      for (const [name, data] of this.files) this._say(`[FILE:${SD_PREFIX}${name}|SIZE:${data.length}]`);
+      for (const [name, data] of this.files) this._say(`[FILE: ${name}|SIZE:${data.length}]`); // 4.1.1 biçimi
       this._say('ok');
       return;
     }
@@ -314,24 +345,32 @@ export class FakeSerial {
       const name = this._sdName(line);
       const data = this.files.get(name);
       if (!data || this.state !== 'Idle') { this._say('error:60'); return; }
-      this._say('ok');
+      if (this.deferRunAck) this._ackOwed = true; else this._say('ok');
       const lines = new TextDecoder().decode(data).split(/\r?\n/).map((l) => l.trim()).filter((l) => l);
       this.job = { name, lines, line: 0, timer: null, abs: true };
       this._setState('Run');
       this._runJob();
       return;
     }
+    if (up === '$#') {
+      this._say(`[G54:${f3(this.wco)}]`);
+      this._say(this._prbLine());
+      this._say('ok');
+      return;
+    }
     if (up === '$X') {
+      if (this.critical) { this._say('ok'); return; }
       if (this.state === 'Alarm') this._setState('Idle');
       this._say('[MSG:Caution: Unlocked]');
       this._say('ok');
       return;
     }
-    if (up === '$H') {
-      if (this.state !== 'Idle' && this.state !== 'Alarm') { this._say('error:8'); return; }
+    if (/^\$H[XYZ]*$/.test(up)) { // $H: tüm eksenler; $HZ, $HXY: yalnız yazılan eksenler
+      if (this.critical || (this.state !== 'Idle' && this.state !== 'Alarm')) { this._say('error:8'); return; }
+      const only = up.slice(2);
       this._setState('Home');
       this._homeTimer = unref(setTimeout(() => {
-        this.mpos = [0, 0, 0];
+        this.mpos = this.mpos.map((v, i) => (!only || only.includes('XYZ'[i]) ? 0 : v));
         this._setState('Idle');
         this._say('ok');
       }, HOME_MS));
@@ -376,6 +415,12 @@ export class FakeSerial {
       this._say('ok');
       return;
     }
+    // Elle verilen G-code (makrolar: XY sıfıra git, Z yukarı, prob): boştayken hareket hemen uygulanır.
+    // G90/G91 kipi iş satırlarından ayrı tutulur.
+    if (/^[GM]/.test(up) && this.state === 'Idle') {
+      this.mdi ??= { abs: true };
+      this._execLine(line, this.mdi);
+    }
     this._say('ok'); // diğer her şey kabul edilir
   }
 
@@ -392,7 +437,7 @@ export class FakeSerial {
     clearTimeout(j.timer);
     const step = () => {
       if (this.job !== j || this.state !== 'Run') return;
-      if (j.line >= j.lines.length) { this._stopJob(); this._setState('Idle'); return; }
+      if (j.line >= j.lines.length) { this._stopJob('ok'); this._setState('Idle'); return; }
       this._execLine(j.lines[j.line]);
       j.line++;
       const wait = j.line >= j.lines.length ? END_MS : (this.lineMs * 100) / this.feedOv;
@@ -407,27 +452,33 @@ export class FakeSerial {
     this._wcoDirty = true;
   }
 
-  _execLine(line) {
+  // modal: { abs } (G90/G91 kipi); varsayılan çalışan iş
+  _execLine(line, modal = this.job) {
     const up = line.toUpperCase().replace(/\(.*?\)|;.*$/g, '').trim();
     if (/^G10\s*L\s*20/.test(up)) { this._setWco(axisWords(up.replace(/^G10\s*L\s*20\s*P\s*\d+/, ''))); return; }
     if (/G38\.\d/.test(up)) { // prob: Z sacın yüzeyinde durur
       const z = Array.isArray(this.probeZ) ? this.probeZ.shift() : this.probeZ;
       this.mpos[2] = round3(z);
+      this.probeOk = true;
+      this._prb = this.mpos.slice();
+      this._say(this._prbLine()); // FluidNC her probdan sonra kendiliğinden bildirir
       return;
     }
-    if (/G90(?!\d)/.test(up)) this.job.abs = true;
-    if (/G91(?!\d)/.test(up)) this.job.abs = false;
+    if (/G90(?!\d)/.test(up)) modal.abs = true;
+    if (/G91(?!\d)/.test(up)) modal.abs = false;
     const w = axisWords(up.replace(/[FSPIJKR]\s*-?\d*\.?\d+/g, ''));
     ['X', 'Y', 'Z'].forEach((a, i) => {
       if (w[a] === undefined) return;
-      this.mpos[i] = round3(this.job.abs ? w[a] + this.wco[i] : this.mpos[i] + w[a]);
+      this.mpos[i] = round3(modal.abs ? w[a] + this.wco[i] : this.mpos[i] + w[a]);
     });
   }
 
   _pauseJob() { if (this.job) clearTimeout(this.job.timer); }
 
-  _stopJob() {
+  // ack: ertelenmiş $SD/Run cevabı (yarıda kesilen iş: error:113, Reset)
+  _stopJob(ack = 'error:113') {
     if (this.job) clearTimeout(this.job.timer);
     this.job = null;
+    if (this._ackOwed) { this._ackOwed = false; this._say(ack); }
   }
 }

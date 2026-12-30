@@ -9,7 +9,7 @@ import { Session } from '../session.js';
 const STATUS_QUERY = 0x3f; // '?'
 const LF = 0x0a;
 const STOP_BYTES = [0x18, 0x85, 0x21]; // sıfırlama, jog iptali, ilerlemeyi durdur
-const WELCOME = /^Grbl \S+ \[FluidNC|^Grbl /;
+export const WELCOME = /^Grbl \S+ \[FluidNC|^Grbl /;
 
 export class UsbConnection extends EventTarget {
   constructor({ transport, pollMs = 100, now = () => Date.now() }) {
@@ -75,8 +75,9 @@ export class UsbConnection extends EventTarget {
     this._buf = parts.pop();
     for (const raw of parts) {
       const line = raw.replace(/\r$/, '').trim();
-      if (!line) continue;
+      if (!line) { this.dispatchEvent(new Event('blank')); continue; } // dosya okurken boş satırlar da sayılır
       const c = classifyLine(line);
+      Object.defineProperty(c, 'raw', { value: raw.replace(/\r$/, '') }); // kırpılmamış satır (dosya okuma boyut sayar)
       if (c.type === 'status') {
         this.status = this._tracker.update(c.status);
         this.lastStatusAt = this.now();

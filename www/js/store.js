@@ -1,26 +1,45 @@
 // Tablette kalıcı kayıt: makrolar, ayarlar, son açılan G-code dosyaları.
-// Tek makine vardır (El Terminali'ndeki makine listesi kaldırıldı).
+// Makine listesi (ağdaki kartlar) El Terminali'ndeki gibidir; makrolar ve reçeteler bütün makinelerde ortaktır.
 // Depo (localStorage arayüzü: getItem/setItem/removeItem) dışarıdan verilebilir.
 // Anahtarlar 'plazma.' ile başlar; kesim kaydı (log:*) ve defter (journal) ile çakışmaz.
+import { defaultRecipes, cleanRecipes } from './ui/recipes.js';
+
 const PREFIX = 'plazma.';
-const DEFAULT_SETTINGS = { sound: true, vibration: true };
+// link: bağlanılacak makine; 'usb', kayıtlı makinenin kimliği ya da null (henüz seçilmedi)
+// headOffset: bu makinenin prob anahtarı boşluğu (G10 L20 Z değeri, mm). Dosya başka değer taşısa da açılışta buna çevrilir.
+const DEFAULT_SETTINGS = { sound: true, vibration: true, scanSubnet: '', scanPort: 80, link: null, headOffset: -2 };
 
 export const MAX_FILES = 10;
 // Boyut hesabı: saklanan metnin UTF-16 uzunluğu (String.length) sayılır, bayt değil.
 // Toplam ve tek dosya sınırı 2 MB = 2 * 1024 * 1024 birimdir.
 export const MAX_TOTAL = 2 * 1024 * 1024;
 
-// Torç / iş mili AÇAN makro bilerek yok. Hepsi düzenlenebilir ya da silinebilir.
+// Torcu açan tek hazır makro 'Torç testi'dir (çalıştırmadan önce onay sorulur). Hepsi düzenlenebilir ya da silinebilir.
 const DEFAULT_MACRO_LIST = [
   ['XY sıfıra git', 'G90 G0 X0 Y0'],
   ['Z sıfıra git', 'G90 G0 Z0'],
   ['Z 10 mm yukarı', 'G91 G0 Z10\nG90'],
   ['Z prob (sıfırla)', 'G38.2 Z-20 F50\nG10 L20 P1 Z0\nG91 G0 Z5\nG90'],
-  ['Torç / iş mili kapat', 'M5'],
+  ['Torç / iş mili kapat', 'M3 S0'],
+  // Torcu yarım saniye yakıp söndürür: röle, tetik ve hava denenir. Torcun altı boş olmalı
+  ['Torç testi', 'M3 S1000\nG4 P0.5\nM3 S0'],
+  // Z Home'da en üste çıkar (makine ayarı): sac yüklerken / sarf değiştirirken torç kenara takılmaz
+  ['Torcu en üste çek', '$HZ'],
+  ['Kaldır, XY sıfıra git', '$HZ\nG90 G0 X0 Y0'],
+  // Prob girişini dener: değmezse kart hata verir; iş sıfırını DEĞİŞTİRMEZ
+  ['Prob testi (sıfırlamaz)', 'G91\nG38.2 Z-30 F60\nG0 Z10\nG90'],
+  // Yarım kalan kesimden sonra kalan kipleri temizler (göreli kip, inç vb.)
+  ['Kipleri sıfırla', 'M3 S0\nG90 G21 G17 G94 G54'],
 ];
 
 export function newId() {
   return globalThis.crypto?.randomUUID?.() ?? `id-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+// Kayıtlı listede (aynı G-code ile) bulunmayan hazır makrolar: "Hazır makroları geri getir" bunları ekler
+export function missingDefaults(list) {
+  const have = new Set((list ?? []).map((m) => String(m.gcode).trim()));
+  return defaultMacros().filter((m) => !have.has(m.gcode.trim()));
 }
 
 export function defaultMacros() {
@@ -42,6 +61,7 @@ export function createStore(storage = globalThis.localStorage, { now = () => Dat
   };
 
   let defaultsCache = null;
+  let recipesCache = null;
 
   // Dizin: en eski başta. Her giriş { name, size, openedAt }.
   const readIndex = () => {
@@ -52,7 +72,22 @@ export function createStore(storage = globalThis.localStorage, { now = () => Dat
   const loadText = (name) => { try { return storage.getItem(fileKey(name)); } catch { return null; } };
   const dropFile = (name) => { try { storage.removeItem(fileKey(name)); } catch { /* yok say */ } };
 
+  const listMachines = () => {
+    const v = read('machines', []);
+    return Array.isArray(v) ? v.filter((m) => m && m.id && m.lastIp) : [];
+  };
+
   return {
+    listMachines,
+    saveMachine(m) {
+      const list = listMachines();
+      const full = { port: 80, wsPort: null, hostname: null, ...m, id: m.id ?? newId() };
+      const i = list.findIndex((x) => x.id === full.id);
+      if (i >= 0) list[i] = full; else list.push(full);
+      write('machines', list);
+      return full;
+    },
+    removeMachine(id) { write('machines', listMachines().filter((x) => x.id !== id)); },
     // Kayıt yoksa hazır makrolar ilk okumada bir kez üretilir ve saklanır (kimlikler sabit kalır)
     macros() {
       const list = read('macros', null);
@@ -67,6 +102,20 @@ export function createStore(storage = globalThis.localStorage, { now = () => Dat
     saveMacros(macros) {
       if (!write('macros', macros)) throw new Error('Kaydedilemedi: depolama dolu');
       defaultsCache = null;
+    },
+    // Reçeteler: kayıt yoksa başlangıç reçetesi ilk okumada bir kez üretilir (makrolar gibi)
+    recipes() {
+      const list = cleanRecipes(read('recipes', null));
+      if (list) return list;
+      if (!recipesCache) {
+        recipesCache = defaultRecipes();
+        write('recipes', recipesCache);
+      }
+      return recipesCache;
+    },
+    saveRecipes(list) {
+      if (!write('recipes', list)) throw new Error('Kaydedilemedi: depolama dolu');
+      recipesCache = null;
     },
     getSettings() {
       return { ...DEFAULT_SETTINGS, ...read('settings', {}) };
@@ -131,4 +180,35 @@ export function createStore(storage = globalThis.localStorage, { now = () => Dat
       }
     },
   };
+}
+
+// Taramada bulunan kartları kayıtlı makinelerle eşleştirir.
+// Aynı hostname birden fazla kartta/kayıtta varsa ve IP de tutmuyorsa tahmin etmez: 'ambiguous'.
+export function matchFound(machines, found) {
+  const matches = {};
+  const ambiguous = [];
+  const used = new Set();
+  const count = (arr, h) => arr.filter((x) => x.hostname === h).length;
+
+  for (const f of found) {
+    // Adı başka bir kayıtlı makineyle ortaksa IP'ye de güvenilmez (DHCP iki kartın adresini değiştirebilir)
+    if (f.hostname && count(machines, f.hostname) > 1) continue;
+    const byIp = machines.filter((m) => m.lastIp === f.ip && (!m.hostname || !f.hostname || m.hostname === f.hostname));
+    if (byIp.length === 1 && !used.has(byIp[0].id)) {
+      matches[f.ip] = byIp[0].id;
+      used.add(byIp[0].id);
+    }
+  }
+  for (const f of found) {
+    if (matches[f.ip] || !f.hostname) continue;
+    const stored = machines.filter((m) => m.hostname === f.hostname && !used.has(m.id));
+    if (stored.length === 0) continue;
+    if (stored.length === 1 && count(found, f.hostname) === 1 && count(machines, f.hostname) === 1) {
+      matches[f.ip] = stored[0].id;
+      used.add(stored[0].id);
+    } else {
+      ambiguous.push(f.ip);
+    }
+  }
+  return { matches, ambiguous };
 }

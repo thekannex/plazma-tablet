@@ -5,20 +5,26 @@
 // 'busy' (kesim yürütücü meşgul/boş oldu), 'axes' (makine alanı okundu), 'update' (güncelleme sonucu),
 // 'battery' (batarya okundu), 'job' (karta gidecek iş yeniden hesaplandı: adet / açı / ayar değişti),
 // 'angle' (sac açısı durumu değişti: ölçüldü / sıfırlandı / geçersiz oldu / köşe işaretlendi).
+import { cardText } from './gcode/card-text.js';
 import { h, toast } from './ui/dom.js';
 import { createStore } from './store.js';
-import { createUsbSession } from './fluidnc/usb-connection.js';
+import { UsbConnection } from './fluidnc/usb-connection.js';
+import { WifiConnection } from './fluidnc/wifi-connection.js';
+import { wifiFiles } from './fluidnc/wifi-files.js';
+import { boardMachine, guardUnload, KART_VERSION } from './board-page.js';
+import { Session } from './session.js';
 import { nativeUsbTransport, isNative, getAppVersion, getBattery, vibrate, httpGetText } from './native.js';
 import { FakeSerial } from './dev/fake-serial.js';
 import { SAMPLE_SD } from './dev/sample-sd.js';
 import { JobRunner } from './job/runner.js';
 import { JobLog } from './job/log.js';
 import { createJournal } from './job/journal.js';
+import { createBlackbox, BlackboxWatcher } from './job/blackbox.js';
 import { attachSafetyStops } from './safety.js';
 import { Feedback, webAudioTones } from './feedback.js';
 import { UpdateChecker } from './update.js';
 import { interpret } from './gcode/interp.js';
-import { applyParams } from './gcode/params.js';
+import { applyParams, withMachineHeadOffset } from './gcode/params.js';
 import { checkBounds } from './gcode/limits.js';
 import { createLayout } from './ui/layout.js';
 import { createPreview } from './ui/preview.js';
@@ -31,16 +37,19 @@ import { renderJournal } from './ui/journal.js';
 import { attachJobHooks, checkUnfinishedOnStart } from './ui/resume-dialog.js';
 import { attachKeepAwake } from './keep-awake.js';
 import { readAxes } from './fluidnc/axes.js';
+import { alarmLine } from './fluidnc/alarms.js';
 import { HomedTracker, boundsCheckFor, zeroCorner } from './job/precheck.js';
 import { buildJob } from './job/pipeline.js';
-import { CORNERS, MAX_COUNT } from './gcode/nest.js';
+import { CORNERS, LAYOUTS, MAX_COUNT } from './gcode/nest.js';
 import { angleState, machineXY, measureEdge, cornerStillZero } from './job/sheet-angle.js';
 
-const FAKE = new URLSearchParams(location.search).get('fake') === '1';
+const USB_MACHINE = { id: 'usb', name: 'Plazma (USB)' };
+const BOARD = boardMachine(); // kart sürümünde sayfanın açıldığı kart, tablet uygulamasında null
+const FAKE = !BOARD && new URLSearchParams(location.search).get('fake') === '1';
 const BUSY = new Set(['uploading', 'starting', 'running', 'pausing']);
 const NEST_DEBOUNCE_MS = 150; // adet / açı tuşlarına basılırken her seferinde yeniden hesaplanmasın
-const DEFAULT_NEST = { count: 1, gap: 10, margin: 10, sheetW: 1500, sheetH: 3000, corner: 'fl', orient: 0 };
-
+// order / waitSec: soğutmalı kesim (kopya sırası: düz ya da atlayarak; kopyalar arası bekleme, s)
+const DEFAULT_NEST = { count: 1, gap: 10, margin: 10, sheetW: 1500, sheetH: 3000, corner: 'fl', orient: 0, layout: 'grid', order: 'plain', waitSec: 0 };
 // Dizilim ayarını doğrular: geçersiz alanlar eski değerde kalır
 function cleanNest(base, part) {
   const out = { ...base };
@@ -51,6 +60,10 @@ function cleanNest(base, part) {
   for (const k of ['sheetW', 'sheetH']) { const v = num(part[k], 1); if (v !== null) out[k] = v; }
   if (CORNERS[part.corner]) out.corner = part.corner;
   if (part.orient === 0 || part.orient === 90) out.orient = part.orient;
+  if (LAYOUTS.includes(part.layout)) out.layout = part.layout;
+  if (part.order === 'plain' || part.order === 'skip') out.order = part.order;
+  const ws = num(part.waitSec, 0, 600);
+  if (ws !== null) out.waitSec = ws;
   return out;
 }
 
@@ -114,12 +127,22 @@ class App extends EventTarget {
       this.fake = null;
       transportFactory = () => nativeUsbTransport();
     }
-    this.session = createUsbSession(transportFactory);
+    // Bağlantı: USB kablosu ya da ağdaki bir kart (Makineler ekranından seçilir, hatırlanır)
+    const link = this.store.getSettings().link;
+    const saved = this.store.listMachines().find((m) => m.id === link);
+    this.session = new Session(BOARD ?? saved ?? USB_MACHINE, {
+      connectionFactory: ({ ip, port, wsPort, machine }) => (machine.id === 'usb'
+        ? new UsbConnection({ transport: transportFactory() })
+        : new WifiConnection({ ip, port, wsPort, files: wifiFiles })),
+    });
     // iş sıfırı (WCO) kaydedilen köşeden ayrılırsa ya da geri gelirse açı durumu değişir
     this.session.addEventListener('change', () => this._syncAngle());
     this.jobLog = new JobLog();
     this.runner = new JobRunner({ session: this.session, log: this.jobLog });
     this.journal = createJournal();
+    // Kara kutu: kopma / çökme / alarm olaylarının zaman damgalı kaydı (Defter sekmesinde görünür)
+    this.blackbox = createBlackbox();
+    this.bbWatch = new BlackboxWatcher({ box: this.blackbox });
 
     // Güncelleme yalnız Android uygulamasında denetlenir (tarayıcıda hiç ağ isteği yok)
     this.updater = isNative
@@ -136,6 +159,41 @@ class App extends EventTarget {
         this.emit('busy');
       }
     });
+  }
+
+  // Kesim sürerken makine değişmez (ağ taraması da yapılmaz)
+  canSwitch() {
+    if (BOARD) { toast('Bu sayfa kartın içinden açıldı; başka makine seçilmez'); return false; }
+    if (!this.busy) return true;
+    toast('Kesim sürerken makine değiştirilemez', 'err');
+    return false;
+  }
+
+  // Makineler ekranından seçim: 'usb' ya da kayıtlı makine. Seçim hatırlanır. → değiştiyse true
+  connectTo(target, { close = true } = {}) {
+    if (!this.canSwitch()) return false;
+    this.fb.press();
+    const m = target === 'usb' ? USB_MACHINE : target;
+    const old = this.session.machine;
+    this.store.saveSettings({ ...this.store.getSettings(), link: m.id });
+    const same = old.id === m.id && old.lastIp === m.lastIp && old.port === m.port;
+    if (!(same && this.session.live)) {
+      if (old.id !== m.id) {
+        // Ağdaki başka bir karta geçildi: yarım kalan işin bekleyen sıfırlaması ona gönderilmez.
+        // USB ↔ Wi-Fi geçişi aynı makine olabilir (kablo koptu): yürüyen işe yeniden bağlanılabilsin.
+        if (old.id !== 'usb' && m.id !== 'usb') this.runner.forgetMachine();
+        this.pendingP1 = null;
+        this.setAxes(null);
+        this.emit('machine');
+      }
+      this.session.switchMachine(m);
+    }
+    if (close) this.layout?.hideMachines();
+    return true;
+  }
+
+  machineRenamed(m) {
+    if (this.session.machine.id === m.id) this.session.machine = { ...this.session.machine, name: m.name };
   }
 
   emit(name, detail = null) { this.dispatchEvent(new CustomEvent(name, { detail })); }
@@ -163,6 +221,7 @@ class App extends EventTarget {
     this.preview?.invalidate();
   }
 
+  get kartVersion() { return BOARD ? KART_VERSION : null; }
   get version() { return this.updater?.version ?? null; }
   get update() { return this.updater?.update ?? null; }
   checkUpdates() { return this.updater ? this.updater.check() : null; }
@@ -194,8 +253,10 @@ class App extends EventTarget {
       edits = r.edits;
       if (r.dropped) toast('Ayar değişiklikleri sıfırlandı', 'err');
     }
-    const output = applyParams(text, program, edits);
     const settings = this.store.getSettings();
+    // Kayıtlı düzenleme geri gelmediyse dosyanın kafa ofseti makinenin değerine çevrilir (Ayarlar'da değiştirilebilir)
+    if (!Object.keys(edits).length) edits = withMachineHeadOffset(text, program, edits, Number(settings.headOffset));
+    const output = applyParams(text, program, edits);
     const def = settings.nestDefaults ?? {};
     let nest = cleanNest(DEFAULT_NEST, def);
     nest.corner = zeroCorner(text, program.bounds)?.code ?? 'fl';
@@ -205,6 +266,8 @@ class App extends EventTarget {
     this.program = program;
     this.highlight = null;
     this.edits = edits;
+    this.thcCal = null; // { recipeId, shape, length }: açık dosya THC kalibrasyon yoluysa (recipes.js)
+    this.appliedRecipe = null; // { name, amps }: Ayarlar'da uygulanan reçete (kesim onayında hatırlatılır)
     this.output = output;
     this.nest = nest;
     this.sheetDeg = this._effectiveDeg(); // kayıtlı açı yalnız iş sıfırı hâlâ ölçüm köşesindeyse uygulanır
@@ -357,8 +420,8 @@ class App extends EventTarget {
       ...s,
       lastFile: this.file.name,
       lastEdits: { key, edits: this.edits },
-      nestDefaults: { gap: n.gap, margin: n.margin, sheetW: n.sheetW, sheetH: n.sheetH },
-      lastNest: { key, count: n.count, corner: n.corner, orient: n.orient },
+      nestDefaults: { gap: n.gap, margin: n.margin, sheetW: n.sheetW, sheetH: n.sheetH, order: n.order, waitSec: n.waitSec },
+      lastNest: { key, count: n.count, corner: n.corner, orient: n.orient, layout: n.layout },
     });
     if (!ok) toast('Ayarlar kaydedilemedi (depolama dolu)', 'err');
   }
@@ -366,7 +429,7 @@ class App extends EventTarget {
   // (ayarlar + adet + sac açısı uygulanmış; asıl dosya değişmez)
   jobText() {
     this.flushJob();
-    return this.job?.text ?? this.output?.text ?? this.file?.text ?? null;
+    return cardText(this.job?.text ?? this.output?.text ?? this.file?.text ?? null);
   }
 
   // Karta gidecek işin yorumu (çizim, sınır, ön kontroller bunu kullanır); dosya yoksa null
@@ -432,7 +495,7 @@ app.layout = layout;
 layout.registerTab('files', 'Dosyalar', renderFilesTab);
 layout.registerTab('params', 'Ayarlar', renderParamsTab);
 layout.registerTab('nest', 'Adet', renderNestTab);
-layout.registerTab('zero', 'Sıfır', renderZeroTab);
+layout.registerTab('zero', 'Sıfır', renderZeroTab, { scrollbar: true });
 layout.registerTab('cut', 'Kesim', renderCutTab);
 layout.registerTab('journal', 'Defter', renderJournal);
 
@@ -482,7 +545,7 @@ drawInfo();
 // --- oturum olayları ---
 app.session.addEventListener('message', (e) => {
   const d = e.detail;
-  if (d.type === 'alarm') toast(`ALARM:${d.code}`, 'err');
+  if (d.type === 'alarm') toast(alarmLine(d.code), 'err');
 });
 app.session.addEventListener('log', () => {
   const k = app.session.log.at(-1)?.kind;
@@ -517,9 +580,26 @@ app.session.addEventListener('change', () => {
   if (app.session.live) app.homedTracker.status(app.session.status);
 });
 
+// --- makine adı: bağlanınca ve kart her yeniden başladığında bir kez sorulur ($I). Kart çökmeden sonra
+// ayarsız ('Default (Test Drive)') açıldıysa çizimin üstünde uyarı çıkar (alarm-card.js) ---
+let nameAsk = 0;
+let nameTries = 0; // cevap vermeyen kart sürekli sorulmaz: bağlantı / yeniden başlama başına en çok 3
+let nameConn = null;
+app.session.addEventListener('change', () => {
+  const s = app.session;
+  if (s.conn !== nameConn) { nameConn = s.conn; nameTries = 0; }
+  if (s.boardName != null) { nameTries = 0; return; }
+  if (nameTries >= 3 || app.busy || s.macroRunner.running || s.contJogger.active) return;
+  if (!s.settled() || Date.now() - nameAsk < 3000) return;
+  nameAsk = Date.now();
+  nameTries++;
+  s.sendLine('$I');
+});
+
 // --- makine alanı: makine yerleşik Idle iken bir kez okunur (okunamazsa 10 s sonra yeniden) ---
 let axesReading = false;
 let axesTry = 0;
+app.addEventListener('machine', () => { axesTry = 0; });
 app.session.addEventListener('change', async () => {
   const s = app.session;
   if (app.axes || axesReading || app.busy || s.macroRunner.running || s.contJogger.active) return;
@@ -527,10 +607,59 @@ app.session.addEventListener('change', async () => {
   axesReading = true;
   axesTry = Date.now();
   try {
+    const conn = s.conn;
     const a = await readAxes(s);
-    if (a) app.setAxes(a);
+    if (a && s.conn === conn) app.setAxes(a); // okurken makine değiştiyse eski makinenin alanı yazılmaz
   } catch { /* yeniden denenir */ } finally { axesReading = false; }
 });
+
+// --- kara kutu: kartın başına geleni kendiliğinden kaydeder (job/blackbox.js) ---
+const bbSnap = () => {
+  const s = app.session;
+  const st = s.status;
+  return { connected: s.connected, boardName: s.boardName, noConfig: s.noConfig, state: st?.state ?? null, mpos: st?.mpos ?? null, sd: st?.sd ?? null, job: app.runner.state, file: app.file?.name ?? null };
+};
+const bbEmit = () => app.emit('blackbox');
+const bbSafe = (fn) => { try { fn(); bbEmit(); } catch { /* kara kutu hiçbir şeyi durdurmaz */ } };
+let bbConn = null;
+const bbOnStatus = () => { try { app.bbWatch.status(bbSnap()); } catch { /* yok say */ } };
+const bbOnReset = () => bbSafe(() => app.bbWatch.reset());
+app.session.addEventListener('change', () => {
+  const s = app.session;
+  if (s.conn !== bbConn) {
+    bbConn?.removeEventListener('status', bbOnStatus);
+    bbConn?.removeEventListener('reset', bbOnReset);
+    bbConn = s.conn;
+    bbConn?.addEventListener('status', bbOnStatus);
+    bbConn?.addEventListener('reset', bbOnReset);
+  }
+  const w = app.bbWatch;
+  bbSafe(() => {
+    w.session(bbSnap());
+    w.bootTick();
+    // kartın açılış kaydı ($SS): bağlantı / yeniden başlama başına bir kez, yalnız makine boştayken
+    if (w.bootDue && !app.busy && !axesReading && !s.macroRunner.running && !s.contJogger.active && s.settled() && s.sendLine('$SS')) w.bootStart();
+  });
+});
+app.session.addEventListener('message', (e) => {
+  const d = e.detail;
+  if (d.type === 'alarm') bbSafe(() => app.bbWatch.alarm(d.code));
+  else if (d.type === 'msg') {
+    // açılış kaydı toplanırken bütün satırlar; sonrasında yalnız hata / uyarı mesajları yazılır
+    try {
+      if (app.bbWatch.boot) app.bbWatch.message(d.text);
+      else if (/^(ERR|WARN)\b/i.test(d.text) && app.bbWatch.cardText(d.text)) bbEmit();
+    } catch { /* yok say */ }
+  }
+});
+// kartın 'error:N' cevapları (hangi satırın hatası olduğu bilinmese de alarmdan hemen önceki numara ipucudur)
+app.session.addEventListener('log', () => {
+  const l = app.session.log.at(-1);
+  if (l?.kind !== 'error') return;
+  try { if (app.bbWatch.cardText(l.text)) bbEmit(); } catch { /* yok say */ }
+});
+app.runner.addEventListener('change', () => bbSafe(() => app.bbWatch.job(app.runner.state, app.file?.name ?? null, app.runner.interruption?.reason)));
+Promise.resolve(isNative ? getAppVersion() : null).catch(() => null).then((v) => bbSafe(() => app.bbWatch.appStart(typeof v === 'string' ? v : v?.version)));
 
 // --- batarya (Android): 30 s'de bir ---
 async function pollBattery() {
@@ -545,8 +674,11 @@ setInterval(pollBattery, 30000);
 attachJobHooks(app);
 // --- ekran: makineye bağlıyken ya da kesim sürerken kapanmaz ---
 attachKeepAwake(app);
+if (BOARD) guardUnload(window, () => app.busy);
 if (FAKE) window.fake = app.fake; // tarayıcıda deneme: fake.detach() ile USB kopar
 
 // Ekran makineye bağlıyken ve kesim sürerken uyanık tutulur (keep-awake.js)
 app.session.open();
+// Bağlantı hiç seçilmediyse önce makineler ekranı (El Terminali'ndeki gibi)
+if (!FAKE && !BOARD && !app.store.getSettings().link) layout.showMachines();
 checkUnfinishedOnStart(app).catch((e) => console.error(e));

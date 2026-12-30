@@ -6,11 +6,13 @@
 //          'foreign' (tablet iş yürütmüyorken makinede iş görüldü; detail: { sdFile })
 // Uygulama yeniden açıldığında tabletin kendi işi (tablet-is.nc / tablet-devam.nc) sürüyorsa ve en yeni
 // bitmemiş kayıt o dosyaya aitse kayda yeniden bağlanılır (reattached = true): kesim 'running' sürer.
+import { alarmLine } from '../fluidnc/alarms.js';
 import { uploadFile, runCommand, JOB_FILE, RESUME_FILE } from '../fluidnc/sdfile.js';
-import { stopCommands } from '../safety.js';
+import { stopCommands, torchOffOnStop, TORCH_OFF_LINE } from '../safety.js';
 import { locateStop } from '../gcode/resume.js';
 import { interpret } from '../gcode/interp.js';
 
+const RESET_ERROR = 113; // FluidNC 4.1.1: sıfırlama işi kesince $SD/Run'ın ertelenmiş cevabı 'error:113' olur
 export const RECONNECT_WAIT_MS = 5000; // USB koptuktan sonra yürüyen işe yeniden bağlanma süresi
 export const HALT_TIMEOUT_MS = 3000;   // '!' sonrası tam durmayı (Hold:0) bekleme sınırı
 export const START_TIMEOUT_MS = 5000;  // $SD/Run cevabını bekleme sınırı
@@ -31,9 +33,23 @@ export function donePercent(program) {
   return Math.max(0, Math.min(99, (off / total) * 100 - DONE_SD_SLACK));
 }
 
+// Programın bittiği iş konumu (son XY'si bilinen satır); bağıl / bilinmeyen XY'de null
+export function endXYOf(program) {
+  if (!program?.lines || program.xyUnknown) return null;
+  for (let i = program.lines.length - 1; i >= 0; i--) {
+    const to = program.lines[i].to;
+    if (to && Number.isFinite(to[0]) && Number.isFinite(to[1])) return [to[0], to[1]];
+  }
+  return null;
+}
+const END_TOL_MM = 1;
+
 const safeInterpret = (text) => { try { return text ? interpret(text) : null; } catch { return null; } };
 const RUN_FILES = [JOB_FILE, RESUME_FILE];
 // Durum raporuna göre SD işi sürüyor mu (G4 beklemesinde FluidNC Idle + SD bildirebilir)
+// Prob sonucu satırı: [PRB:x,y,z:1]. Kart bunu yalnız bellekte tutar; elektrik kesilince :0 olur
+const PRB = /^\[PRB:[^\]]*:([01])\]/;
+
 const jobLiveOf = (st) => st?.sd != null && st.state !== 'Alarm';
 
 const FEED_HOLD = 0x21;   // '!'
@@ -83,6 +99,10 @@ export class JobRunner extends EventTarget {
     // Bekleyen 0x18: 'halt' (durdururken bağlantı koptu) ya da 'torch' (iş bizim 0x18'imiz olmadan bitti:
     // hata, erken bitiş, USB kopukken bitiş — M3 açık kalmış olabilir). İlk Idle / Hold:0 raporunda gönderilir.
     this._pendingReset = null;
+    // Elektrik kesintisi mi, yalnız bağlantı mı koptu? İşte başarılı prob görüldüyse (_probed) yeniden
+    // bağlanınca '$#' ile prob kaydı sorulur; silinmişse kart elektriksiz kalmıştır.
+    this._probed = false;
+    this._askPower = null; // null | 'ask' (sorulacak) | 'wait' (cevap bekleniyor)
     this._errorPending = false; // 'error:' geldi, sonraki rapor işin sürüp sürmediğini söyleyecek
     this._untrackedHalt = null; // izlenmeyen işi DUR ile bitirme sözü
 
@@ -137,6 +157,7 @@ export class JobRunner extends EventTarget {
     }
 
     const jobLive = jobLiveOf(st);
+    this._powerCheck(jobLive);
 
     // Kopan USB'den sonra yeni bağlantının ilk raporu: iş sürüyor mu?
     if (this.linkLost && this.state === 'running') {
@@ -162,19 +183,27 @@ export class JobRunner extends EventTarget {
     if (ACTIVE.has(this.state)) {
       this._sample(st);
       if (st.sd != null && this._ours(st)) this._lastSd = st.sd;
+      // SD alanı Run sürerken kaybolduysa kart dosyayı sonuna kadar okuyup kapatmıştır (küçük dosyada
+      // FluidNC 4.0.3 bitiş 'ok'u da yollamaz): kalan hareket kuyruktadır, makine durunca iş bitmiştir.
+      else if (st.sd == null && st.state === 'Run' && this._lastSd != null) this._eof = true;
       if (this.state !== 'running') return;
       if (st.sdFile && !this._ours(st)) { this._interrupt('other'); return; }
       // 'error:' satırından sonraki rapor: iş sürüyorsa hata tabletin kendi satırınındı (yok sayılır)
       if (this._errorPending) {
+        const why = this._errorPending;
         this._errorPending = false;
-        if (!(jobLive && this._ours(st))) { this._interrupt('error'); this._torchOff(conn, st); return; }
+        if (!(jobLive && this._ours(st))) { this._interrupt(why); this._torchOff(conn, st); return; }
       }
       if (st.state === 'Alarm') { this._interrupt('alarm'); return; }
       if (st.state === 'Idle' && st.sd == null) {
         if (++this._idleCount >= 2) {
           // İş ancak dosyanın sonuna (son torç kapatmanın ötesine) gelindiyse bitmiştir. Değilse kart iş
           // ortasında durmuş (ör. THC Nano sıfırladı ama karşılama satırı USB'ye gelmedi): kesinti.
-          if (this._lastSd != null && this._lastSd >= this._donePct) this._finishDone();
+          // SD alanının erken kaybolması tek başına yetmez: kart dosyayı okuma hatasıyla da kapatır
+          // (20 Aralık isofix: %10'da kapandı, torç kontür ortasında kaldı, iş "Tamam" sayıldı). Bu yolda
+          // makine programın bittiği konumda da olmalı.
+          const pctOk = this._lastSd != null && this._lastSd >= this._donePct;
+          if (pctOk || (this._eof && this._atEnd(st) !== false)) this._finishDone();
           else { this._interrupt('reset'); this._torchOff(conn, st); }
         }
       } else this._idleCount = 0;
@@ -211,6 +240,26 @@ export class JobRunner extends EventTarget {
     if (conn && st) this._pendingCheck(conn, st);
   }
 
+  // Bağlantı kesintisinden sonraki raporda (iş sürmüyorsa) karta prob kaydı sorulur
+  _powerCheck(jobLive) {
+    if (this._askPower !== 'ask' || jobLive || this.linkLost) return;
+    if (this.state !== 'interrupted' || this.interruption?.reason !== 'usb') { this._askPower = null; return; }
+    if (this.session.sendLine('$#')) this._askPower = 'wait';
+  }
+
+  _onProbe(ok) {
+    if (this._askPower === 'wait') {
+      this._askPower = null;
+      if (ok || this.state !== 'interrupted' || this.interruption?.reason !== 'usb') return;
+      // Kart yeniden açılmış: iş orada bitti, makine son kayıttan sonra kesmeyi sürdürmüş olamaz
+      // (yalnız bağlantı elektrikten önce koptuysa; onu kullanıcı parçaya bakarak onaylar)
+      if (!this.log.reclassify('power')) return;
+      this.interruption = { ...this.interruption, reason: 'power' };
+      this.dispatchEvent(new Event('power'));
+      this._emit();
+    } else if (ok && (this.state === 'running' || this.state === 'starting')) this._probed = true;
+  }
+
   _reattach(st) {
     const f = st.sdFile;
     const runFile = f && RUN_FILES.find((n) => f === n || f.endsWith('/' + n));
@@ -221,20 +270,33 @@ export class JobRunner extends EventTarget {
     this.runFile = runFile;
     this.program = safeInterpret(entry.meta?.text);
     this._donePct = donePercent(this.program);
+    this._endXY = endXYOf(this.program);
     if (st.wcoKnown && st.wco) this._wco = st.wco.slice();
     else if (Array.isArray(entry.meta?.wco)) this._wco = entry.meta.wco.slice();
     this.interruption = null;
     this.linkLost = false;
     this.lastSampleAt = null;
     this._lastSd = st.sd;
+    this._eof = false;
     this._idleCount = 0;
     this._errorPending = false;
     this._stopRequested = false;
     this._foreignSeen = false;
     this.reattached = true;
+    this._probed = false;
+    this._askPower = null;
     this._setState('running');
     this._sample(st);
     return true;
+  }
+
+  // Makine programın son konumunda mı? true / false; bilinmiyorsa null
+  _atEnd(st) {
+    const e = this._endXY;
+    if (!e) return null;
+    const w = st.wcoKnown && st.wpos ? st.wpos : st.mpos ? st.mpos.map((v, i) => v - this._wco[i]) : null;
+    if (!w || !Number.isFinite(w[0]) || !Number.isFinite(w[1])) return null;
+    return Math.hypot(w[0] - e[0], w[1] - e[1]) <= END_TOL_MM;
   }
 
   _sample(st) {
@@ -251,11 +313,19 @@ export class JobRunner extends EventTarget {
 
   _onLine(conn, c) {
     if (conn !== this._conn) return;
+    const prb = c.type === 'other' ? PRB.exec(c.text) : null;
+    if (prb) this._onProbe(prb[1] === '1');
+    // Ertelenmiş 'ok': kart dosyayı sonuna kadar okudu. Son durum raporu (SD %) kaçsa da iş tamamlanmış sayılır.
+    if (this._ackPending && (c.type === 'ok' || c.type === 'error')) {
+      this._ackPending = false;
+      if (c.type === 'ok') this._lastSd = 100;
+    }
     if (this.state === 'running') {
       if (c.type === 'alarm') this._interrupt(alarmReason(c));
       else if (c.type === 'error') {
         // Kesinti hemen yazılmaz: sonraki durum raporu işin sürüp sürmediğini söyler
-        this._errorPending = true;
+        if (c.code !== RESET_ERROR) this._errorPending = 'error';
+        else if (!this._errorPending) this._errorPending = 'reset'; // asıl hata önce geldiyse o kalır
         this.log.note({ t: this.now(), kind: 'error', code: c.code });
       }
     } else if (this.state === 'pausing' && c.type === 'alarm') {
@@ -267,18 +337,35 @@ export class JobRunner extends EventTarget {
   // gönderildiği anda durum 'interrupted' olduğundan buraya düşmez.
   _onReset(conn) {
     if (conn !== this._conn) return;
-    if (ACTIVE.has(this.state)) this._interrupt('reset');
+    // Kopukluktan sonraki karşılama satırı: nedeni (elektrik mi) prob kaydı söyleyecek
+    if (ACTIVE.has(this.state)) this._interrupt(this.linkLost ? 'usb' : 'reset');
   }
 
   _onClose(conn) {
     if (conn !== this._conn) return;
+    if (this._askPower === 'wait') this._askPower = 'ask'; // cevap gelmeden koptu: yeniden sorulur
     this._linkDown();
+  }
+
+  // Başka makineye geçildi: önceki makinenin yarım işine ait bekleyen 0x18 ve geri alma kuralı düşer
+  // Kullanıcı devam penceresini kapattı ("Kapat / Yok say"): yarım iş artık ekranda tutulmaz
+  dismiss() {
+    if (this.state === 'interrupted') this._setState('idle');
+  }
+
+  // (kesim kaydı ve devam penceresi durur)
+  forgetMachine() {
+    this._pendingReset = null;
+    this._foreignSeen = false;
+    this._askPower = null;
+    if (this.state === 'interrupted' || this.state === 'done') this._setState('idle');
   }
 
   _linkDown() {
     if (this.state !== 'running' || this.linkLost) return;
     // Hemen kesinti yazılmaz: kablo yeniden takılabilir, kart işi sürdürüyor olabilir
     this.linkLost = true;
+    this._ackPending = false; // cevap kopan bağlantıya gider
     clearTimeout(this._lostTimer);
     this._lostTimer = setTimeout(() => {
       if (this.linkLost && this.state === 'running') this._interrupt('usb');
@@ -291,6 +378,7 @@ export class JobRunner extends EventTarget {
     this.linkLost = false;
     // USB kopukken iş bitmiş olabilir (ör. hatayla): bağlanınca Idle görülürse 0x18
     if (reason === 'usb') this._torchOff();
+    this._askPower = reason === 'usb' && this._probed ? 'ask' : null;
     this.interruption = { reason, at: this.lastSampleAt ?? this.now(), exact };
     this.log.finish(reason);
     this._setState('interrupted');
@@ -334,10 +422,15 @@ export class JobRunner extends EventTarget {
     this.lastSampleAt = null;
     this.reattached = false;
     this._lastSd = null;
+    this._eof = false;
     this._donePct = donePercent(program ?? safeInterpret(text));
+    this._endXY = endXYOf(safeInterpret(text) ?? program); // karta giden metnin son konumu
     this._pendingReset = null;
     this._idleCount = 0;
+    this._probed = false;
+    this._askPower = null;
     this._stopRequested = false;
+    this._ackPending = false; // $SD/Run'ın ertelenmiş 'ok'u bekleniyor
     this._setState('uploading');
 
     let started;
@@ -381,6 +474,7 @@ export class JobRunner extends EventTarget {
   }
 
   // $SD/Run gönder, 'ok' bekle ('error:' gelirse ya da süre dolarsa hata).
+  // FluidNC 4.1.1 'ok'u iş başlarken değil BİTİNCE yollar: durum raporunda bizim işimiz (SD:) görülünce de başlamıştır.
   // Dönüş: 'ok' ya da 'closed' (gönderildikten sonra bağlantı koptu: iş başlamış olabilir)
   _sendRun(line) {
     const conn = this.session.conn;
@@ -389,18 +483,21 @@ export class JobRunner extends EventTarget {
       const done = (err, how = 'ok') => {
         clearTimeout(timer);
         conn?.removeEventListener('line', on);
+        conn?.removeEventListener('status', onStatus);
         conn?.removeEventListener('close', onClose);
         if (err) reject(err); else resolve(how);
       };
+      const onStatus = (e) => { if (sent && jobLiveOf(e.detail) && e.detail.sdFile && this._ours(e.detail)) { this._ackPending = true; done(null); } };
       const onClose = () => { if (sent) done(null, 'closed'); else done(new Error('Makine hazır değil')); };
       const on = (e) => {
         const c = e.detail;
         if (c.type === 'ok') done();
         else if (c.type === 'error') done(new Error('Kesim başlatılamadı (error:' + c.code + ')'));
-        else if (c.type === 'alarm') done(new Error('Kesim başlatılamadı (ALARM:' + c.code + ')'));
+        else if (c.type === 'alarm') done(new Error('Kesim başlatılamadı. ' + alarmLine(c.code)));
       };
       const timer = setTimeout(() => done(new Error('Kesim başlatılamadı (cevap yok)')), this.startTimeoutMs);
       conn?.addEventListener('line', on);
+      conn?.addEventListener('status', onStatus);
       conn?.addEventListener('close', onClose);
       sent = true;
       if (!conn || !this.session.sendLine(line)) { sent = false; done(new Error('Makine hazır değil')); }
@@ -471,7 +568,11 @@ export class JobRunner extends EventTarget {
     }
     const machineJob = st && this.session.connected
       && (st.state === 'Run' || (st.state === 'Hold' && st.sd != null));
-    if (!machineJob) return Promise.resolve();
+    if (!machineJob) {
+      // İş yok (makro / elle M3 ile açılmış torç): DUR torcu da kapatır
+      if (torchOffOnStop(st?.state ?? null)) this.session.sendLine(TORCH_OFF_LINE);
+      return Promise.resolve();
+    }
     if (!this._untrackedHalt) {
       this._untrackedHalt = this._haltMachine(() => true).finally(() => { this._untrackedHalt = null; });
     }

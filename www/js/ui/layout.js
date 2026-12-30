@@ -7,7 +7,13 @@
 //   layout.select(id), layout.current, layout.rerender() (açık sekmeyi baştan çiz)
 //   layout.setTabBadge(id, text|null) (ör. 'KESİMDE'), layout.previewHost (çizim kutusu)
 import { h } from './dom.js';
+import { closeKeypad } from './keypad.js';
+import { createScrollbar } from './scrollbar.js';
 import { stateLabel, stateClass } from './common.js';
+import { createAlarmCard } from './alarm-card.js';
+import { renderMachines } from './machines.js';
+import { jobPill } from '../job/precheck.js';
+import { openResumeDialog, isResumeDialogOpen } from './resume-dialog.js';
 
 export function createLayout(root, app) {
   const canvas = h('canvas', { class: 'pv-canvas', 'aria-label': 'Kesim yolu çizimi' });
@@ -16,14 +22,18 @@ export function createLayout(root, app) {
   const pvLegend = h('div', { class: 'pv-legend' },
     h('span', { class: 'lg-cut' }, 'kesim'), h('span', { class: 'lg-rapid' }, 'boşta'),
     h('span', { class: 'lg-pierce' }, '✕ delme'), h('span', { class: 'lg-torch' }, '● torç'));
-  const previewHost = h('section', { id: 'preview' }, canvas, pvEmpty, pvInfo, pvLegend);
+  const alarm = createAlarmCard(app);
+  const previewHost = h('section', { id: 'preview' }, canvas, pvEmpty, pvInfo, pvLegend, alarm.el);
 
   const tabbar = h('nav', { id: 'tabbar', role: 'tablist' });
   const body = h('div', { id: 'tabbody', class: 'scroll', role: 'tabpanel' });
-  const panel = h('aside', { id: 'panel' }, tabbar, body);
+  const sbar = createScrollbar(body);
+  const panel = h('aside', { id: 'panel' }, tabbar, h('div', { id: 'tabwrap' }, body, sbar.el));
 
-  const strip = createStrip(app);
-  root.replaceChildren(h('div', { id: 'main' }, previewHost, panel), strip.el);
+  const strip = createStrip(app, { onState: () => { layout.hideMachines(); alarm.show(); }, onLink: () => layout.toggleMachines() });
+  const machines = h('section', { id: 'machines', hidden: true });
+  let machinesOff = null; // açık makineler ekranının temizleyicisi
+  root.replaceChildren(h('div', { id: 'main' }, previewHost, panel, machines), strip.el);
 
   const tabs = new Map(); // id → { label, render, btn, badge }
   let current = null;
@@ -37,6 +47,7 @@ export function createLayout(root, app) {
   }
 
   function draw() {
+    closeKeypad(); // sekme değişince açık tuş takımı kapanır
     try { cleanup?.(); } catch { /* yok say */ }
     cleanup = null;
     body.replaceChildren();
@@ -45,6 +56,7 @@ export function createLayout(root, app) {
     if (!t) return;
     const r = t.render(body, app);
     cleanup = typeof r === 'function' ? r : null;
+    sbar.show(!!t.opts.scrollbar);
   }
 
   const layout = {
@@ -55,11 +67,12 @@ export function createLayout(root, app) {
     strip,
     get current() { return current; },
 
-    registerTab(id, label, render) {
+    registerTab(id, label, render, opts = {}) {
       const old = tabs.get(id);
       if (old) {
         old.label = label;
         old.render = render;
+        old.opts = opts;
         old.text.textContent = label;
         if (current === id) draw();
         return;
@@ -70,7 +83,7 @@ export function createLayout(root, app) {
         role: 'tab', dataset: { tab: id },
         onclick: () => { app.fb?.press(); layout.select(id); },
       }, text, badge);
-      tabs.set(id, { label, render, btn, text, badge });
+      tabs.set(id, { label, render, opts, btn, text, badge });
       tabbar.append(btn);
       if (!current) layout.select(id);
     },
@@ -81,6 +94,22 @@ export function createLayout(root, app) {
       paintTabs();
       draw();
     },
+
+    showMachines() {
+      if (machinesOff) return;
+      closeKeypad();
+      machines.hidden = false;
+      machinesOff = renderMachines(machines, app);
+    },
+    hideMachines() {
+      if (!machinesOff) return;
+      machinesOff();
+      machinesOff = null;
+      closeKeypad();
+      machines.hidden = true;
+      machines.replaceChildren();
+    },
+    toggleMachines() { if (machinesOff) layout.hideMachines(); else if (app.canSwitch()) layout.showMachines(); },
 
     rerender() { draw(); },
 
@@ -94,23 +123,34 @@ export function createLayout(root, app) {
   return layout;
 }
 
-// --- alt şerit: USB, makine durumu, X/Y/Z (iş), dosya adı, DUR ---
+// --- alt şerit: bağlantı (dokununca makineler ekranı), makine durumu, X/Y/Z (iş), dosya adı, DUR ---
 
 const fmtPos = (v) => (v == null || !Number.isFinite(v) ? '—' : v.toFixed(1));
 
-function usbText(s) {
-  if (s.live) return ['USB BAĞLI', 'ok'];
+function linkText(s) {
+  const usb = s.machine.id === 'usb';
+  if (s.live) return [usb ? 'USB BAĞLI' : 'WI‑FI BAĞLI', 'ok'];
   if (s.connected) return ['CEVAP YOK', 'warn'];
   if (s.connecting) return ['BAĞLANIYOR…', 'warn'];
-  return ['KABLOYU TAKIN', 'err'];
+  return [usb ? 'KABLOYU TAKIN' : 'WI‑FI YOK', 'err'];
 }
 
-export function createStrip(app) {
-  const usb = h('span', { class: 'pill' });
-  const state = h('span', { class: 'pill' });
+export function createStrip(app, { onState, onLink } = {}) {
+  const usb = h('button', { class: 'pill', 'aria-label': 'Makineler: bağlantıyı seç', onclick: () => { app.fb?.press(); onLink?.(); } });
+  const state = h('span', { class: 'pill', onclick: () => onState?.() }); // gizlenen alarm kartını geri açar
   const ax = ['X', 'Y', 'Z'].map((a) => h('span', { class: 'v' }));
   const pos = h('div', { class: 'pos' }, ...['X', 'Y', 'Z'].flatMap((a, i) => [h('b', {}, a), ax[i]]));
-  const job = h('span', { class: 'pill job', hidden: true });
+  let jobTap = false;
+  // YARIM KALDI etiketine dokunmak devam penceresini açar (Kapat / Yok say ile etiket de kalkar)
+  const job = h('span', {
+    class: 'pill job', hidden: true,
+    onclick: () => {
+      const r = app.runner;
+      if (!jobTap || !r?.logId || isResumeDialogOpen()) return;
+      app.fb?.press();
+      openResumeDialog(app, { logId: r.logId, interruption: r.interruption ? { ...r.interruption } : null });
+    },
+  });
   const file = h('span', { class: 'fname' });
   const stop = h('button', {
     id: 'stop', type: 'button',
@@ -123,9 +163,9 @@ export function createStrip(app) {
 
   function update() {
     const s = app.session;
-    const [ut, uc] = usbText(s);
+    const [ut, uc] = linkText(s);
     usb.textContent = ut;
-    usb.className = 'pill ' + uc;
+    usb.className = 'pill link ' + uc;
     if (!s.live && s.error && !s.connected) usb.title = s.error;
     state.textContent = stateLabel(s);
     state.className = 'pill ' + (s.connected ? stateClass(s) : 'off');
@@ -134,14 +174,8 @@ export function createStrip(app) {
     const w = s.live ? s.status?.wpos : null;
     ax.forEach((e, i) => { e.textContent = fmtPos(w?.[i]); });
 
-    const r = app.runner;
-    let jt = '';
-    let jc = 'warn';
-    if (r?.state === 'uploading') jt = progress != null ? `Yükleme %${progress}` : 'Yükleniyor…';
-    else if (r?.state === 'starting') jt = 'Başlatılıyor…';
-    else if (r?.state === 'running') { jt = r.linkLost ? 'USB koptu…' : 'KESİYOR'; jc = r.linkLost ? 'err' : 'ok'; }
-    else if (r?.state === 'pausing') jt = 'Duruyor…';
-    else if (r?.state === 'interrupted') { jt = 'YARIM KALDI'; jc = 'err'; }
+    const { text: jt, cls: jc, tap } = jobPill(app.runner, progress);
+    jobTap = tap;
     job.hidden = !jt;
     job.textContent = jt;
     job.className = 'pill job ' + jc;

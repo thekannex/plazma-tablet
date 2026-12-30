@@ -7,6 +7,7 @@
 // openResumeDialog(app, { logId, interruption }): pencere sağ paneli kaplar, çizim (solda) ve DUR
 //   (alt şeritte) açık kalır. Devam dosyası her zaman KAYITTAKİ metinden üretilir (meta.text): açık
 //   dosya o arada değişmiş olabilir.
+import { thcCalResult } from './recipes.js';
 import { h, toast } from './dom.js';
 import { JobLog } from '../job/log.js';
 import { interpret } from '../gcode/interp.js';
@@ -85,12 +86,19 @@ export function attachJobHooks(app) {
         if (st === 'done') toast('Kuru kesim bitti', 'ok');
         else if (st === 'interrupted') { app.fb.error(); toast('Kuru kesim durdu', 'err'); }
         else if (st === 'running' && was === 'idle' && r.reattached) toast('Kuru kesim sürüyor', 'ok');
-        else if (st === 'running' && was === 'interrupted') toast('USB yeniden bağlandı, kuru kesim sürüyor', 'ok');
+        else if (st === 'running' && was === 'interrupted') toast('Yeniden bağlandı, kuru kesim sürüyor', 'ok');
         return;
       }
       if (st === 'done') {
         writeJournal(app, r.log.entry, 'done');
         toast('Kesim bitti', 'ok');
+        // THC kalibrasyon yolu: Z özeti + Nano'da okunan voltajın reçeteye yazılması
+        const cal = r.log.entry?.meta?.thcCal;
+        if (cal) {
+          let samples = [];
+          try { samples = JobLog.load(r.logId)?.samples ?? []; } catch { samples = []; }
+          thcCalResult(app, cal, samples).catch((e) => console.error(e));
+        }
       } else if (st === 'interrupted') {
         writeJournal(app, r.log.entry, r.interruption?.reason ?? 'other');
         app.fb.error();
@@ -105,12 +113,18 @@ export function attachJobHooks(app) {
         // USB geç bağlandı ve iş sürüyordu: kesinti geri alındı
         closeResumeDialog(r.logId);
         journalPatch(app, r.logId, { result: null, endedAt: null });
-        toast('USB yeniden bağlandı, kesim sürüyor', 'ok');
+        toast('Yeniden bağlandı, kesim sürüyor', 'ok');
       }
     } catch (e) {
       // arayüz hatası kesimi etkilemez
       console.error(e);
     }
+  });
+  // Bağlantı geri geldi ve kartın elektriksiz kaldığı anlaşıldı: açık pencere yeni seçenekle yenilenir
+  r.addEventListener('power', () => {
+    if (r.log.entry?.meta?.dryRun) return;
+    journalPatch(app, r.logId, { result: 'power' });
+    if (current?.logId === r.logId) openResumeDialog(app, { logId: r.logId, interruption: { ...r.interruption } });
   });
 }
 
@@ -177,7 +191,10 @@ export function openResumeDialog(app, { logId, interruption = null }) {
   function close(mark) {
     if (!alive) return;
     alive = false;
-    if (mark) { try { JobLog.markResumed(logId); } catch { /* yok say */ } }
+    if (mark) {
+      try { JobLog.markResumed(logId); } catch { /* yok say */ }
+      if (app.runner?.logId === logId) app.runner.dismiss?.(); // alt şeritteki YARIM KALDI etiketi de kalkar
+    }
     listeners.forEach((f) => f());
     pane.remove();
     app.setPreviewOverride(null);
@@ -218,14 +235,17 @@ export function openResumeDialog(app, { logId, interruption = null }) {
   // (USB koptu / program kapandı: son kayıt makinenin durduğu yer değil). Bu durumda yalnız kontür başından.
   let pick = stop.kind === 'unknown' || reason === 'app' || reason === 'usb';
   let picked = stop.contour ?? (finished ? null : 0);
+  // Elektrik kesintisinde son kayıt durulan yerdir; ama bağlantı elektrikten önce koptuysa makine biraz daha
+  // kesmiş olabilir. Bu yüzden yer, kullanıcı parçaya bakıp onaylamadan kullanılmaz.
+  let confirmed = reason !== 'power';
   let wcoAccepted = null; // kullanıcının onayladığı fark [dx, dy]; fark değişirse onay geçersiz
   let built = null; // { mode, res, rprog }
   const point = Array.isArray(stop.point) ? stop.point : null;
 
   // Kablo takılınca kart Idle görünüyorsa iş çıkarken bitmiş olabilir
-  const maybeFinished = () => (reason === 'app' || reason === 'usb') && s.live && s.status?.state === 'Idle';
+  const maybeFinished = () => (reason === 'app' || reason === 'usb' || reason === 'power') && s.live && s.status?.state === 'Idle';
   // USB / program kapandı: son örnek makinenin durduğu yer değil
-  const pointLabel = reason === 'usb' || reason === 'app' ? 'Son kayıt' : 'Kalınan yer';
+  const pointLabel = reason === 'usb' || reason === 'app' || reason === 'power' ? 'Son kayıt' : 'Kalınan yer';
   // Devam kesiminin devamında kontür numaraları asıl dosyadaki gibi gösterilir
   const base = Number.isInteger(rec.meta.contourBase) ? rec.meta.contourBase : 0;
   const cno = (i) => base + i + 1;
@@ -249,7 +269,7 @@ export function openResumeDialog(app, { logId, interruption = null }) {
   function machineSection() {
     const out = [];
     if (!s.live) {
-      out.push(h('p', { class: 'warnbox' }, 'Makine bağlı değil. Kabloyu takın; bağlanınca devam edebilirsiniz.'));
+      out.push(h('p', { class: 'warnbox' }, 'Makine bağlı değil. Bağlantı gelince devam edebilirsiniz.'));
       return { out, ready: false };
     }
     const st = s.status?.state;
@@ -379,6 +399,25 @@ export function openResumeDialog(app, { logId, interruption = null }) {
       return;
     }
 
+    if (!confirmed && !pick) {
+      const pc = contourPercent(program, stop);
+      const where = finished ? 'son kontürün sonu'
+        : stop.kind === 'cut' ? `${cno(stop.contour)}. kontür${pc != null ? `, %${pc}` : ''}` : `${cno(stop.contour)}. kontürün başı`;
+      const [ask, yes] = finished ? ['bütün kontürler kesilmiş mi?', 'Evet, hepsi kesilmiş']
+        : stop.kind === 'cut' ? ['kesik, çizimdeki kırmızı noktada mı bitiyor?', 'Evet, orada bitiyor']
+          : [`${cno(stop.contour)}. kontür hiç kesilmemiş mi?`, 'Evet, kesilmemiş'];
+      parts.push(
+        h('p', { class: 'rwhere' }, 'Son kayıt: ' + where),
+        h('p', { class: 'warnbox' }, 'Parçaya bakın: ' + ask),
+        h('button', { class: 'btn go wide', onclick: () => { app.fb.press(); confirmed = true; draw(); } }, yes),
+        h('button', { class: 'btn wide', onclick: () => { app.fb.press(); pick = true; showStopPreview(); draw(); } }, 'Hayır, kontürü ben seçeceğim'),
+        h('p', { class: 'muted' }, 'Bağlantı elektrikten önce koptuysa makine biraz daha kesmiş olabilir.'
+          + (s.status?.state === 'Alarm' ? ' Çizimi görmek için ALARM kutusunda Gizle’ye basın.' : '')),
+        h('div', { class: 'dlg-actions' }, dismissBtn()));
+      body.replaceChildren(...head, ...parts);
+      return;
+    }
+
     if (finished && !pick) {
       parts.push(
         h('p', { class: 'okbox' }, 'Bütün kontürler kesilmiş görünüyor.'),
@@ -401,7 +440,7 @@ export function openResumeDialog(app, { logId, interruption = null }) {
     if (pick) {
       if (maybeFinished()) parts.push(h('p', { class: 'warnbox' }, 'İş bitmiş olabilir'));
       parts.push(h('p', { class: 'warnbox' }, 'Kalınan yer kesin bilinmiyor'));
-      if (reason === 'usb') parts.push(h('p', { class: 'muted' }, 'Kablo çıkıkken kart işi sürdürmüş olabilir; son kayıt makinenin durduğu yer değildir.'));
+      if (reason === 'usb') parts.push(h('p', { class: 'muted' }, 'Bağlantı yokken kart işi sürdürmüş olabilir; son kayıt makinenin durduğu yer değildir.'));
       parts.push(h('p', {}, 'Parçaya bakın ve kesilmemiş ilk kontürü seçin (çizimde sarı görünür). Devam kontürün başından olur.'));
       parts.push(h('div', { class: 'clist' }, ...program.contours.map((c) => h('button', {
         class: 'chip' + (picked === c.index ? ' on' : ''),

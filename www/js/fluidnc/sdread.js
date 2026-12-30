@@ -29,12 +29,13 @@ export function sizeMatches(lines, size) {
 
 // Belirli satırlar gelene dek 'line' olaylarını dinle. onLine true dönerse biter.
 // idleMs boyunca hiçbir satır gelmezse ya da bağlantı koparsa / kart sıfırlanırsa hata.
-function listen(conn, onLine, idleMs, failText) {
+function listen(conn, onLine, idleMs, failText, onBlank = null) {
   return new Promise((resolve, reject) => {
     let timer = null;
     const done = (err, val) => {
       clearTimeout(timer);
       conn.removeEventListener('line', on);
+      if (onBlank) conn.removeEventListener('blank', onBlank);
       conn.removeEventListener('close', onClose);
       conn.removeEventListener('reset', onReset);
       if (err) reject(err); else resolve(val);
@@ -50,6 +51,7 @@ function listen(conn, onLine, idleMs, failText) {
       try { if (onLine(c)) done(null); } catch (err) { done(err); }
     }
     conn.addEventListener('line', on);
+    if (onBlank) conn.addEventListener('blank', onBlank);
     conn.addEventListener('close', onClose);
     conn.addEventListener('reset', onReset);
     arm();
@@ -75,19 +77,26 @@ export async function listSdFiles(session, { idleMs = 5000 } = {}) {
 export async function readSdFile(session, name, size, onProgress, { idleMs = 5000 } = {}) {
   const conn = session.conn;
   if (!conn?.connected) throw new Error('Makineye bağlı değil');
+  if (conn.downloadText) { // Wi-Fi: dosya tek parça iner
+    const text = (await conn.downloadText(name)).replace(/\r\n/g, '\n');
+    const all = text.replace(/\n$/, '').split('\n');
+    if (!sizeMatches(all, size)) throw new Error(`${READ_FAIL}: eksik geldi (${text.length} / ${size} bayt)`);
+    onProgress?.(size, size);
+    return all.join('\n') + '\n';
+  }
   const enc = new TextEncoder();
   const lines = [];
   let got = 0;
   let lastTick = 0;
   const p = listen(conn, (c) => {
     if (c.type === 'ok') return true;
-    const t = c.text ?? '';
+    const t = c.raw ?? c.text ?? '';
     lines.push(t);
     got += enc.encode(t).length + 1;
     const now = Date.now();
     if (onProgress && now - lastTick > 100) { lastTick = now; onProgress(Math.min(got, size), size); }
     return false;
-  }, idleMs, READ_FAIL);
+  }, idleMs, READ_FAIL, () => { lines.push(''); got += 1; });
   if (!conn.sendLine(SHOW_CMD + SD_PREFIX + name)) throw new Error(READ_FAIL);
   try {
     await p;

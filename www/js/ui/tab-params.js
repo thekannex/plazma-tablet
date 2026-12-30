@@ -3,6 +3,9 @@
 // app.edits biçimi (applyParams ile aynı): { <tür>: { '<eski değer>': yeni değer }, cutFeedPercent?: sayı }
 import { h } from './dom.js';
 import { PARAM_KINDS, PARAM_LABELS, findParams, formatNumber } from '../gcode/params.js';
+import { paramIcon } from './param-icons.js';
+import { recipeBar } from './recipes.js';
+import { attachKeypad } from './keypad.js';
 
 export const THC_NOTE = 'THC açıkken kesim yüksekliği yalnız başlangıç yüksekliğidir';
 
@@ -119,10 +122,11 @@ export function renderParamsTab(root, app) {
 
   const summary = h('span', { class: 'p-sum' });
   const revert = h('button', {
-    class: 'btn', onclick: () => { app.fb?.press(); app.setEdits({}, { force: true }); },
+    class: 'btn', onclick: () => { app.fb?.press(); app.appliedRecipe = null; app.setEdits({}, { force: true }); },
   }, 'Dosyadaki haline dön');
 
   const pctIn = h('input', { class: 'num', type: 'text', inputmode: 'decimal', autocomplete: 'off', placeholder: '100', 'aria-label': 'Tüm kesim hızları yüzde' });
+  attachKeypad(pctIn, { label: 'Tüm kesim hızları %' });
   pctIn.addEventListener('input', () => {
     const t = pctIn.value.trim();
     if (t === '') { pctIn.classList.remove('bad'); app.setEdits(setFeedPercent(app.edits, null)); return; }
@@ -135,10 +139,11 @@ export function renderParamsTab(root, app) {
 
   const model = paramModel(groups, app.edits);
   const sections = model.map((g) => {
-    const head = h('h3', {}, g.label);
+    const head = h('div', { class: 'phead' }, paramIcon(g.kind) ?? '', h('h3', {}, g.label));
     if (!g.rows.length) return h('section', { class: 'pgroup' }, head, h('p', { class: 'muted' }, 'Dosyada bulunamadı'));
     const rows = g.rows.map((r) => {
       const el = h('input', { class: 'num', type: 'text', inputmode: 'decimal', autocomplete: 'off', 'aria-label': `${g.label} ${fmt(r.value)}` });
+      attachKeypad(el, { label: `${g.label} (dosyada ${fmt(r.value)})`, negative: g.kind === 'headOffset' });
       const rowEl = h('div', { class: 'prow' },
         h('span', { class: 'pv' }, fmt(r.value)),
         h('span', { class: 'pc' }, `×${r.count} satır`),
@@ -163,8 +168,10 @@ export function renderParamsTab(root, app) {
     return h('section', { class: 'pgroup' }, head, ...rows);
   });
 
+  const recipe = recipeBar(app);
   root.append(
     info,
+    recipe.el,
     h('div', { class: 'p-actions' }, summary, revert),
     ...sections,
   );
@@ -190,6 +197,7 @@ export function renderParamsTab(root, app) {
     for (const it of inputs) it.el.disabled = busy;
     pctIn.disabled = busy;
     if (busy) revert.disabled = true;
+    recipe.refresh();
   }
 
   const onEdits = (e) => refresh(!!e.detail?.force);

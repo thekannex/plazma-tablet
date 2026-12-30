@@ -10,13 +10,19 @@ export const HASH_CMD = null; // kart SHA-256 vermiyorsa null (boyut doğrulamas
 
 export const runCommand = (name) => '$SD/Run=' + SD_PREFIX + name;
 
-// '[FILE:/sd/x.nc|SIZE:384]' ya da '[FILE:x.nc|SIZE:384]' → [{ name, size }]; diğer satırlar yok sayılır
+// → [{ name, size }]; diğer satırlar yok sayılır. FluidNC 4.1.1 biçimi: '[FILE: x.nc|SIZE:384]', klasörün
+// içindekiler bir boşluk daha içeriden: '[DIR:alt]', '[FILE:  y.nc|SIZE:12]' → 'alt/y.nc'.
+// Boşluksuz biçim ('[FILE:/sd/x.nc|SIZE:384]') de okunur.
 export function parseSdList(lines) {
   const out = [];
+  const dirs = [];
   for (const line of lines) {
+    const d = String(line).trim().match(/^\[DIR:( *)([^\]]+)\]$/i);
+    if (d) { dirs.length = Math.min(dirs.length, d[1].length); dirs.push(d[2].trim()); continue; }
     const m = String(line).trim().match(/^\[FILE:([^|\]]+)\|SIZE:(\d+)\]$/i);
     if (!m) continue;
-    let name = m[1];
+    const depth = Math.max(0, m[1].length - m[1].trimStart().length - 1);
+    let name = [...dirs.slice(0, depth), m[1].trim()].join('/');
     if (name.startsWith(SD_PREFIX)) name = name.slice(SD_PREFIX.length);
     out.push({ name, size: Number(m[2]) });
   }
@@ -25,11 +31,45 @@ export function parseSdList(lines) {
 
 const FAIL = 'SD dosyası doğrulanamadı';
 
+// Wi-Fi: dosya HTTP ile gider, boyutu yine kartın listesinden doğrulanır
+async function uploadOverWifi(conn, name, bytes, onProgress, listTimeoutMs) {
+  let onClose;
+  const closed = new Promise((_, rej) => { onClose = () => rej(new Error(FAIL + ' (bağlantı koptu)')); });
+  closed.catch(() => {});
+  conn.addEventListener('close', onClose);
+  let onLine;
+  let timer;
+  try {
+    await Promise.race([conn.uploadBytes(name, bytes, onProgress), closed]);
+    const lines = [];
+    const list = new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(FAIL)), listTimeoutMs);
+      onLine = (e) => {
+        const c = e.detail;
+        if (c.type === 'ok') resolve();
+        else if (c.type === 'error') reject(new Error(FAIL));
+        else lines.push(c.text ?? '');
+      };
+      conn.addEventListener('line', onLine);
+    });
+    if (!conn.sendLine('$SD/List')) throw new Error(FAIL);
+    await Promise.race([list, closed]);
+    const entry = parseSdList(lines).find((f) => f.name === name);
+    if (!entry || entry.size !== bytes.length) throw new Error(FAIL);
+    return { size: entry.size };
+  } finally {
+    clearTimeout(timer);
+    conn.removeEventListener('close', onClose);
+    if (onLine) conn.removeEventListener('line', onLine);
+  }
+}
+
 // session.conn: rawMode(handler|null, leftover), sendLine(line), writeRaw(Uint8Array), 'line' olayları (classifyLine çıktısı)
 export async function uploadFile(session, name, text, onProgress, opts = {}) {
   const conn = session.conn;
   const bytes = new TextEncoder().encode(text);
   const { okTimeoutMs = 5000, listTimeoutMs = 5000, ...xopts } = opts;
+  if (conn?.uploadBytes) return uploadOverWifi(conn, name, bytes, onProgress, listTimeoutMs);
 
   // Gelen ham baytları xmodem'in okuyacağı kuyruğa topla. Aktarım başlamadan gelen
   // '<...>' durum raporları atılır: içlerindeki 'C' (ör. WCO) yanlış başlangıç sayılmasın.

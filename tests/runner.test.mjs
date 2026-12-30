@@ -160,13 +160,13 @@ test('DUR: stopCommands hemen, Hold:0 sonra 0x18; neden stop', async () => {
   } finally { done(); }
 });
 
-test('DUR iş yokken yalnız durdurma baytları', async () => {
+test('DUR iş yokken: durdurma baytı ve torç kapatma satırı (M3 S0); sıfırlama yok', async () => {
   const { runner, writes, done } = await setup();
   try {
     const n = writes.length;
     await runner.stop();
-    const sent = writes.slice(n).filter((w) => w.bytes[0] !== 0x3f).map((w) => w.bytes[0]);
-    assert.deepEqual(sent, [0x85]);
+    const sent = writes.slice(n).filter((w) => w.bytes[0] !== 0x3f).map((w) => (w.bytes.length === 1 ? w.bytes[0] : new TextDecoder().decode(w.bytes).trim()));
+    assert.deepEqual(sent, [0x85, 'M3 S0']);
     assert.equal(runner.state, 'idle');
     assert.equal(runner.interruption, null);
   } finally { done(); }
@@ -488,6 +488,61 @@ test('iş erken bitti (SD sonuna gelinmedi, hata/karşılama yok) → done deği
   } finally { done(); }
 });
 
+test('dismiss: yarım kalan iş ekrandan kalkar (interrupted → idle); süren işe dokunmaz', async () => {
+  const { fake, runner, done } = await setup();
+  try {
+    await runner.start({ fileName: 'p.nc', text: program(100) });
+    await until(() => fake.job && fake.job.line > 10);
+    runner.dismiss();
+    assert.equal(runner.state, 'running');
+    fake._stopJob(); fake._setState('Idle');
+    await until(() => runner.state === 'interrupted');
+    runner.dismiss();
+    assert.equal(runner.state, 'idle');
+  } finally { done(); }
+});
+
+test('kart dosyayı erken okuyup kapattı (SD alanı Run sürerken kayboldu) → iş bitince done (FluidNC 4.0.3, küçük dosya)', async () => {
+  const { fake, runner, done } = await setup({ fakeOpts: { deferRunAck: false } }); // 4.0.3: 'ok' iş başlarken gelir
+  try {
+    await runner.start({ fileName: 'p.nc', text: program(100) });
+    await until(() => fake.job && fake.job.line > 30);
+    await sleep(150); // SD yüzdesi (düşük) bir kez görülsün
+    fake.hideSd = true;
+    await sleep(300); // Run + SD'siz raporlar
+    assert.equal(runner.state, 'running');
+    fake._stopJob(); fake.mpos = [100, 100 % 7, 0]; fake._setState('Idle'); // kuyruk boşaldı: makine program sonunda
+    await until(() => runner.state !== 'running');
+    assert.equal(runner.state, 'done');
+  } finally { done(); }
+});
+
+test('kart dosyayı iş ortasında kapattı (SD alanı kayboldu, makine program sonunda değil) → done değil, kesinti', async () => {
+  const { fake, runner, done } = await setup({ fakeOpts: { deferRunAck: false } });
+  try {
+    await runner.start({ fileName: 'p.nc', text: program(100) });
+    await until(() => fake.job && fake.job.line > 30);
+    await sleep(150);
+    fake.hideSd = true;
+    await sleep(300);
+    fake._stopJob(); fake._setState('Idle'); // torç yolun ortasında kaldı
+    await until(() => runner.state !== 'running');
+    assert.equal(runner.state, 'interrupted');
+    assert.equal(runner.interruption.reason, 'reset');
+  } finally { done(); }
+});
+
+test('son SD yüzdesi raporlarda kaçsa da kartın bitiş ok\'u gelince iş done sayılır', async () => {
+  const { fake, runner, done } = await setup();
+  try {
+    await runner.start({ fileName: 'p.nc', text: program(100) });
+    await until(() => fake.job && fake.job.line > 30);
+    fake._stopJob('ok'); fake._setState('Idle');
+    await until(() => runner.state !== 'running');
+    assert.equal(runner.state, 'done');
+  } finally { done(); }
+});
+
 test('son kontürün torç kapatma satırı geçildiyse kuyrukta biten iş done sayılır; öncesinde bitense kesinti', async () => {
   const text = torchProgram(20, 40);
   {
@@ -497,7 +552,7 @@ test('son kontürün torç kapatma satırı geçildiyse kuyrukta biten iş done 
       const m5 = fake.job.lines.indexOf('M5');
       await until(() => fake.job && fake.job.line > m5 + 15);
       await sleep(120); // bir durum raporu SD yüzdesini görsün
-      fake._stopJob(); fake._setState('Idle');
+      fake._stopJob('ok'); fake._setState('Idle');
       await until(() => runner.state !== 'running');
       assert.equal(runner.state, 'done');
     } finally { done(); }

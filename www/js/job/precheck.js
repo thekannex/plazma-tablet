@@ -10,7 +10,8 @@ export const BATTERY_MIN = 30; // yüzde; altındaysa şarjda olmalı
 // ---- kesinti nedenleri ----
 
 export const REASON_TEXT = {
-  usb: 'USB bağlantısı koptu',
+  usb: 'Makineyle bağlantı koptu',
+  power: 'Elektrik kesildi, kart yeniden açıldı',
   reset: 'Kart sıfırlandı (THC ya da başka kanal)',
   alarm: 'Makine ALARM verdi',
   error: 'Makine hata bildirdi ve iş durdu',
@@ -22,6 +23,19 @@ export const REASON_TEXT = {
 
 export function reasonText(reason) {
   return REASON_TEXT[reason] ?? 'Kesim yarım kaldı';
+}
+
+// Alt şeritteki iş etiketi: { text, cls, tap }. text boşsa etiket gizlenir.
+// Yarıda kalan kuru kesimde etiket yoktur (devam edilecek bir şey yok); gerçek kesimde etikete
+// dokunmak (tap) devam penceresini açar.
+export function jobPill(r, progress = null) {
+  const st = r?.state;
+  if (st === 'uploading') return { text: progress != null ? `Yükleme %${progress}` : 'Yükleniyor…', cls: 'warn', tap: false };
+  if (st === 'starting') return { text: 'Başlatılıyor…', cls: 'warn', tap: false };
+  if (st === 'running') return r.linkLost ? { text: 'Bağlantı koptu…', cls: 'err', tap: false } : { text: 'KESİYOR', cls: 'ok', tap: false };
+  if (st === 'pausing') return { text: 'Duruyor…', cls: 'warn', tap: false };
+  if (st === 'interrupted' && !r.log?.entry?.meta?.dryRun) return { text: 'YARIM KALDI', cls: 'err', tap: true };
+  return { text: '', cls: 'warn', tap: false };
 }
 
 // ---- ön kontroller ----

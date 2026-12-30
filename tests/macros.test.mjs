@@ -52,7 +52,7 @@ test('runner stops on alarm', async () => {
   const { r } = harness();
   const p = r.run(['G38.2 Z-20 F50']);
   r.onLine({ type: 'alarm', code: 4 });
-  assert.deepEqual(await p, { ok: false, error: 'Alarm 4', line: 'G38.2 Z-20 F50' });
+  assert.deepEqual(await p, { ok: false, error: 'ALARM 4: Prob daha başlamadan basılı', line: 'G38.2 Z-20 F50' });
 });
 
 test('runner cancel', async () => {
@@ -77,4 +77,50 @@ test('empty macro resolves ok', async () => {
   const { sent, r } = harness();
   assert.deepEqual(await r.run([]), { ok: true });
   assert.equal(sent.length, 0);
+});
+
+test('validateMacro: ad ve G-code zorunlu, sınırlar', async () => {
+  const { validateMacro } = await import('../www/js/macros/macros.js');
+  assert.equal(validateMacro({ name: 'Park', gcode: 'G90 G0 X0 Y0' }), null);
+  assert.match(validateMacro({ name: '  ', gcode: 'G0 X0' }), /Ad/);
+  assert.match(validateMacro({ name: 'x'.repeat(25), gcode: 'G0 X0' }), /Ad/);
+  assert.match(validateMacro({ name: 'Boş', gcode: '; yalnız yorum\n(yorum)' }), /G-code/);
+  assert.match(validateMacro({ name: 'Uzun', gcode: Array(51).fill('G0 X0').join('\n') }), /50 satır/);
+  assert.match(validateMacro({ name: 'Satır', gcode: 'G0 X' + '1'.repeat(80) }), /80 karakter/);
+  // gerçek zamanlı komut karakterleri (?, !, ~, ctrl-x) satır içinde olamaz
+  assert.match(validateMacro({ name: 'Kötü', gcode: 'G0 X1 !' }), /karakter/);
+  assert.match(validateMacro({ name: 'Kötü', gcode: '?' }), /karakter/);
+});
+
+test('upsertMacro / removeMacro: girdiyi değiştirmeden yeni liste döner', async () => {
+  const { upsertMacro, removeMacro } = await import('../www/js/macros/macros.js');
+  const list = [{ id: 'a', name: 'A', gcode: 'G0 X0' }];
+  const added = upsertMacro(list, { id: 'b', name: 'B', gcode: 'M5' });
+  assert.deepEqual(added.map((m) => m.id), ['a', 'b']);
+  const edited = upsertMacro(added, { id: 'a', name: 'A2', gcode: 'G0 X1' });
+  assert.deepEqual(edited.map((m) => m.name), ['A2', 'B']);
+  assert.deepEqual(removeMacro(edited, 'a').map((m) => m.id), ['b']);
+  assert.equal(list.length, 1);
+});
+
+test('hazır makrolar: hepsi geçerli, torcu yalnız "Torç testi" açar (onay ister); missingDefaults yalnız eksikleri verir', async () => {
+  const { defaultMacros, missingDefaults } = await import('../www/js/store.js');
+  const { validateMacro } = await import('../www/js/macros/macros.js');
+  const all = defaultMacros();
+  for (const m of all) {
+    assert.equal(validateMacro(m), null, m.name);
+    assert.equal(needsConfirm(m.gcode), m.name === 'Torç testi', m.name);
+  }
+  assert.equal(all.find((m) => m.name === 'Torç testi').gcode, 'M3 S1000\nG4 P0.5\nM3 S0');
+  assert.ok(all.some((m) => m.gcode === '$HZ'));
+  assert.equal(missingDefaults(all).length, 0);
+  const some = all.filter((m) => m.name !== 'Torcu en üste çek');
+  assert.deepEqual(missingDefaults(some).map((m) => m.name), ['Torcu en üste çek']);
+  assert.equal(missingDefaults([]).length, all.length);
+});
+
+test('needsConfirm: karttaki dosyayı çalıştıran makro onay ister', () => {
+  assert.equal(needsConfirm('$LocalFS/Run=/ic-test.nc'), true);
+  assert.equal(needsConfirm('$SD/Run=/sd/a.nc'), true);
+  assert.equal(needsConfirm('$H'), false);
 });

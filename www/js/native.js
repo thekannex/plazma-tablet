@@ -1,11 +1,13 @@
 // Android'e özgü işler (yerli eklentiler: UsbSerial, Device, Updater). Tarayıcıda zararsız boş işlem.
 // Android köprüsü eklentileri Capacitor.Plugins.<Ad> olarak yayınlar; @capacitor/core
 // yüklenmediği için registerPlugin yoktur, doğrudan vekil kullanılır.
+import { subnetsToScan } from './net/subnet.js';
 const cap = globalThis.Capacitor;
 export const isNative = !!cap?.isNativePlatform?.();
 const plugin = (name) => (isNative ? cap.Plugins?.[name] ?? null : null);
 const Device = plugin('Device');
 const Updater = plugin('Updater');
+const LocalNet = plugin('LocalNet');
 
 // --- base64 (eklenti köprüsü ikili veriyi base64 metin olarak taşır) ---
 
@@ -87,6 +89,20 @@ export async function listUsbDevices() {
   if (!Usb) return [];
   try { return (await Usb.list())?.devices ?? []; } catch { return []; }
 }
+
+// --- Ağ (Wi-Fi ile bağlanma) ---
+
+// Taranacak /24 ağlar: tabletin bütün ağ arayüzleri. Tarayıcıda boş liste.
+export async function getScanSubnets() {
+  if (!LocalNet) return [];
+  try { return subnetsToScan((await LocalNet.getLocalAddresses())?.addresses); } catch { return []; }
+}
+
+// Dosyayı karta HTTP ile yükler; kartın cevap metni. Tarayıcıda null (fetch kullanılır).
+export const nativeHttpUpload = LocalNet ? async (opts, onProgress) => {
+  const h = await LocalNet.addListener('uploadProgress', (e) => onProgress?.(e.done, e.total));
+  try { return (await LocalNet.upload(opts))?.text ?? ''; } finally { h.remove(); }
+} : null;
 
 // --- Cihaz ---
 

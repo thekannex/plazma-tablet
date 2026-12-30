@@ -1,5 +1,6 @@
-// Dosyalar sekmesi: güncelleme şeridi, "Makinedeki dosyalar" (FluidNC SD kartına ağdan yüklenen G-code,
-// USB'den okunur), "Tabletten aç", son açılan dosyalar, kurulu sürüm.
+// Dosyalar sekmesi: güncelleme şeridi, iki kaynak tuşu ve seçili kaynağın listesi, kurulu sürüm.
+// "Makinedeki dosyalar" (FluidNC SD kartındaki G-code) sekme açılınca kendiliğinden listelenir;
+// "Tabletten aç" tablette kayıtlı dosyaları ve "Başka dosya seç…" tuşunu gösterir.
 import { h, toast, askConfirm } from './dom.js';
 import { installUpdate } from '../native.js';
 import { listSdFiles, readSdFile } from '../fluidnc/sdread.js';
@@ -23,12 +24,24 @@ export function renderFilesTab(root, app) {
   let alive = true;
   const updateBar = h('div', { class: 'update-bar', hidden: true });
   const picker = h('input', { type: 'file', hidden: true });
-  const openBtn = h('button', { class: 'btn srcbtn', onclick: () => { app.fb?.press(); picker.click(); } }, 'Tabletten aç');
-  const sdBtn = h('button', { class: 'btn primary srcbtn', onclick: loadSdList }, 'Makinedeki dosyalar');
+  // İki kaynak, tek liste: yeşil tuş hangi kaynağın listelendiğini gösterir. Sekme makinedeki dosyalarla açılır.
+  let mode = 'sd'; // 'sd' | 'tablet'
+  const openBtn = h('button', { class: 'btn srcbtn', onclick: () => { app.fb?.press(); setMode('tablet'); } }, app.kartVersion ? 'Bu cihazdan aç' : 'Tabletten aç');
+  const sdBtn = h('button', { class: 'btn srcbtn', onclick: () => { setMode('sd'); loadSdList(); } }, 'Makinedeki dosyalar');
+  const pickBtn = h('button', { class: 'btn', onclick: () => { app.fb?.press(); picker.click(); } }, 'Başka dosya seç…');
+  const tabletBox = h('div', { class: 'list', hidden: true });
+  function setMode(m) {
+    mode = m;
+    sdBtn.classList.toggle('primary', mode === 'sd');
+    openBtn.classList.toggle('primary', mode === 'tablet');
+    tabletBox.hidden = mode !== 'tablet';
+    drawSd();
+  }
   const sdBox = h('div', { class: 'list', hidden: true });
   let sdFiles = null;     // son okunan liste
   let sdBusy = false;     // liste ya da dosya okunuyor
   let sdError = '';
+  let sdWaiting = false;  // liste bir engel yüzünden okunamadı (bağlı değil, boşta değil): engel kalkınca kendiliğinden okunur
 
   // Karttan okumak yalnız makine boştayken: kesim SD'den sürerken aynı karttan okunmaz
   const s = app.session;
@@ -40,11 +53,17 @@ export function renderFilesTab(root, app) {
     return '';
   }
 
-  async function loadSdList() {
-    app.fb?.press();
+  // quiet: sekme açılırken kendiliğinden okuma; engel varsa uyarı sesi/baloncuğu yerine listede yazar
+  async function loadSdList({ quiet = false } = {}) {
+    if (!quiet) app.fb?.press();
     const why = sdBlock();
-    if (why) { app.fb?.error(); toast(why, 'err'); return; }
+    if (why) {
+      sdFiles = null; sdError = why; sdWaiting = true; drawSd();
+      if (!quiet) { app.fb?.error(); toast(why, 'err'); }
+      return;
+    }
     if (sdBusy) return;
+    sdWaiting = false;
     sdBusy = true; sdError = ''; drawSd('Liste okunuyor…');
     try { sdFiles = await listSdFiles(s); } catch (e) { sdFiles = null; sdError = e.message; }
     sdBusy = false;
@@ -78,11 +97,11 @@ export function renderFilesTab(root, app) {
   }
 
   function drawSd(note = '') {
-    const open = !!(note || sdFiles || sdError);
-    sdBox.hidden = !open;
-    if (!open) return;
+    sdBox.hidden = mode !== 'sd';
+    if (mode !== 'sd') return;
+    if (!note && !sdFiles && !sdError) note = 'Liste okunmadı';
     const head = h('div', { class: 'sdhead' }, h('h3', {}, 'Makinedeki dosyalar'),
-      h('button', { class: 'chip', onclick: () => { app.fb?.press(); sdFiles = null; sdError = ''; drawSd(); } }, 'Kapat'));
+      h('button', { class: 'chip', onclick: () => loadSdList() }, 'Yenile'));
     let body;
     if (note) body = [h('p', { class: 'muted' }, note)];
     else if (sdError) body = [h('p', { class: 'errbox' }, sdError)];
@@ -113,8 +132,7 @@ export function renderFilesTab(root, app) {
 
   function draw() {
     const busy = app.busy;
-    openBtn.disabled = busy;
-    sdBtn.disabled = busy;
+    pickBtn.disabled = busy;
     current.replaceChildren(app.file
       ? h('p', {}, h('span', { class: 'muted' }, 'Açık: '), app.file.name)
       : h('p', { class: 'muted' }, 'Açık dosya yok'));
@@ -131,12 +149,13 @@ export function renderFilesTab(root, app) {
       },
     },
     h('span', { class: 'row-title' }, f.name),
-    h('span', { class: 'small' }, `${kb(f.size)} · ${when(f.openedAt)}`))) : [h('p', { class: 'empty' }, 'Henüz dosya açılmadı')]));
+    h('span', { class: 'small' }, `${kb(f.size)} · tablette · ${when(f.openedAt)}`))) : [h('p', { class: 'empty' }, 'Tablette kayıtlı dosya yok')]));
   }
 
   function drawUpdate() {
     versionEl.textContent = app.version ? `Plazma Tablet v${app.version} · denetlemek için dokun` : '';
-    versionEl.hidden = !app.version;
+    if (app.kartVersion) versionEl.textContent = `Kart sürümü v${app.kartVersion}`;
+    versionEl.hidden = !versionEl.textContent;
     const u = app.update;
     updateBar.hidden = !u;
     if (!u) return;
@@ -169,8 +188,11 @@ export function renderFilesTab(root, app) {
     else toast(`Güncel (v${app.version})`, 'ok');
   }
 
-  root.append(updateBar, h('div', { class: 'srcrow' }, sdBtn, openBtn), picker, current, sdBox, h('h3', {}, 'Son dosyalar'), list, versionEl);
+  tabletBox.append(h('div', { class: 'sdhead' }, h('h3', {}, app.kartVersion ? 'Bu cihazdaki dosyalar' : 'Tabletteki dosyalar'), pickBtn), list);
+  root.append(updateBar, h('div', { class: 'srcrow' }, sdBtn, openBtn), picker, current, sdBox, tabletBox, versionEl);
   draw();
+  setMode('sd');
+  loadSdList({ quiet: true });
   drawUpdate();
 
   const onUpdate = () => { if (alive) drawUpdate(); };
@@ -178,11 +200,14 @@ export function renderFilesTab(root, app) {
   app.addEventListener('update', onUpdate);
   app.addEventListener('file', onFile);
   app.addEventListener('busy', onFile);
+  const onSession = () => { if (alive && sdWaiting && mode === 'sd' && !sdBusy && !sdBlock()) loadSdList({ quiet: true }); };
+  s.addEventListener('change', onSession);
   app.checkUpdates()?.then(onUpdate);
   return () => {
     alive = false;
     app.removeEventListener('update', onUpdate);
     app.removeEventListener('file', onFile);
     app.removeEventListener('busy', onFile);
+    s.removeEventListener('change', onSession);
   };
 }

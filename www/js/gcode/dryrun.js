@@ -1,36 +1,26 @@
-// Kuru kesim: torç açılmadan, güvenli yükseklikte, kesim yolunu dosyadaki hızlarla gezen G-code.
-// Karta gidecek iş metninden (ayarlar + adet + sac açısı uygulanmış) üretilir; metin -> metin, DOM'suz.
-//  - Torç (M3/M4/M5, S), delme beklemesi (G4), prob (G38.x) ve Z sıfırı (G10 L20 Z) satırları çıkar.
-//  - Bütün hareketler G90 mutlak yazılır, Z sözcüğü yazılmaz: Z en baştaki güvenli yükseklikte kalır.
-//  - Kesim hareketleri (G1/G2/G3) o satırdaki gerçek hızla (modal F dahil) yazılır; yaylar I/J ile aynı kalır.
-import { formatNumber as f } from './params.js';
+// Kuru kesim: karta gidecek iş metni (ayarlar + adet + sac açısı uygulanmış) OLDUĞU GİBİ çalışır;
+// yalnız torcu açan komutlar çıkar. Prob, Z sıfırı, delme / kesim yüksekliği, giriş yolu (lead-in),
+// beklemeler ve hızlar dosyadakiyle aynıdır. Metin -> metin, DOM'suz.
+//  - M3 / M4 sözcükleri ve S değerleri satırdan silinir (satırın geri kalanı kalır); M5 kalır.
+//  - Başa 'M3 S0' (torç kapalı) eklenir. Sonuçta torcu açan komut kalırsa hata verilir.
+import { needsConfirm } from '../macros/macros.js';
 
-const WCS = [54, 55, 56, 57, 58, 59];
+const TORCH_ON = /M\s*0*[34](?![\d.])/gi;
+const S_WORD = /S\s*[\d.]+/gi;
 
-export function dryRunText(text, program, safeZ) {
-  if (!Number.isFinite(safeZ)) throw new Error('Geçersiz güvenli yükseklik');
-  const out = ['G21 G90 ; KURU KESIM: torc kapali, Z sabit', `G0 Z${f(safeZ)}`];
-  for (const line of program.lines) {
-    const get = (L) => line.words.find((w) => w.letter === L)?.value;
-    const gs = line.words.filter((w) => w.letter === 'G').map((w) => w.value);
-    const xyWord = get('X') !== undefined || get('Y') !== undefined;
-    const n = line.index + 1;
-
-    for (const g of gs) if (WCS.includes(g)) out.push('G' + g);
-    if (gs.includes(10) && xyWord) {
-      throw new Error(`Satır ${n}: XY sıfırını değiştiren G10 L20 var; kuru kesim yapılamaz`);
-    }
-    const probe = gs.some((g) => g >= 38.2 && g <= 38.5);
-    if (!(line.motion || probe) || !xyWord) continue; // yalnız Z, torç, bekleme, ayar satırları düşer
-
-    const [x, y] = line.to;
-    if (x === null || y === null) throw new Error(`Satır ${n}: konumu bilinmeyen hareket; kuru kesim yapılamaz`);
-    if (probe || line.motion === 'G0') { out.push(`G0 X${f(x)} Y${f(y)}`); continue; }
-    let s = `${line.motion} X${f(x)} Y${f(y)}`;
-    if (line.arc) s += ` I${f(get('I') ?? 0)} J${f(get('J') ?? 0)}`;
-    if (Number.isFinite(line.feed)) s += ` F${f(line.feed)}`;
-    out.push(s);
+export function dryRunText(text) {
+  const out = ['M3 S0 ; KURU KESIM: torc kapali, gerisi dosyadaki gibi'];
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const semi = raw.indexOf(';');
+    const code = (semi < 0 ? raw : raw.slice(0, semi)).replace(/\([^)]*\)/g, '');
+    const comment = semi < 0 ? '' : raw.slice(semi);
+    if (!TORCH_ON.test(code) && !S_WORD.test(code)) { TORCH_ON.lastIndex = 0; S_WORD.lastIndex = 0; out.push(raw); continue; }
+    TORCH_ON.lastIndex = 0; S_WORD.lastIndex = 0;
+    const rest = code.replace(TORCH_ON, '').replace(S_WORD, '').replace(/\s+/g, ' ').trim();
+    // torç satırı tümüyle boşaldıysa yorum olarak kalır (satır sayısı değişmez: kayıt / kontür eşlemesi bozulmaz)
+    out.push(rest ? (comment ? `${rest} ${comment}` : rest) : `; (kuru kesim: torc komutu cikarildi) ${comment.replace(/^;\s*/, '')}`.trimEnd());
   }
-  out.push(`G0 Z${f(safeZ)}`);
-  return out.join('\n') + '\n';
+  const res = out.join('\n').replace(/\n*$/, '\n');
+  if (needsConfirm(res)) throw new Error('Kuru kesim hazırlanamadı: dosyada çıkarılamayan torç komutu var');
+  return res;
 }

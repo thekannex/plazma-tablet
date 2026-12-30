@@ -41,6 +41,25 @@ test('makine alanı ya da köşe bilinmiyorsa komut yok', () => {
   assert.equal(cornerZeroLine(REAL, 'xx'), null);
 });
 
+test('sanal kart elle verilen G0 hareketini uygular (XY sıfıra git, göreli Z)', async () => {
+  const fake = new FakeSerial();
+  fake.mpos = [-500, 700, -20];
+  fake.wco = [-100, 100, -40];
+  const s = createUsbSession(() => fake);
+  await s.open();
+  try {
+    await until(() => s.live);
+    assert.ok(s.sendLine('G90 G0 X0 Y0'));
+    await until(() => fake.mpos[0] === -100);
+    assert.deepEqual(fake.mpos, [-100, 100, -20]);
+    assert.ok(s.sendLine('G91 G0 Z10'));
+    await until(() => fake.mpos[2] === -10);
+    assert.ok(s.sendLine('G90'));
+    assert.ok(s.sendLine('G0 Z0'));
+    await until(() => fake.mpos[2] === -40);
+  } finally { s.close(); }
+});
+
 test('sanal kart G10 L2 ile WCO yu doğrudan ayarlar', async () => {
   const fake = new FakeSerial();
   fake.mpos = [-500, 700, -20];
@@ -52,5 +71,18 @@ test('sanal kart G10 L2 ile WCO yu doğrudan ayarlar', async () => {
     assert.ok(s.sendLine('G10 L2 P1 X-1750 Y0'));
     await until(() => fake.wco[0] === -1750);
     assert.deepEqual(fake.wco, [-1750, 0, -5]);
+  } finally { s.close(); }
+});
+
+test('sanal kart $HZ ile yalnız Z eksenini Home yapar, X ve Y yerinde kalır', async () => {
+  const fake = new FakeSerial();
+  fake.mpos = [-500, 700, -20];
+  const s = createUsbSession(() => fake);
+  await s.open();
+  try {
+    await until(() => s.live);
+    assert.ok(s.sendLine('$HZ'));
+    await until(() => fake.mpos[2] === 0, 5000);
+    assert.deepEqual(fake.mpos, [-500, 700, 0]);
   } finally { s.close(); }
 });

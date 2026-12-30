@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { interpret } from '../www/js/gcode/interp.js';
 import {
-  CORNERS, partBounds, nestBlockReason, planGrid, bestOrientation, buildNest, rewriteXY, transformLine,
+  CORNERS, partBounds, nestBlockReason, planGrid, bestOrientation, buildNest, rewriteXY, transformLine, skipOrder,
 } from '../www/js/gcode/nest.js';
 
 const read = (n) => readFileSync(new URL('./fixtures/' + n, import.meta.url), 'utf8');
@@ -223,6 +223,64 @@ test('buildNest: başlıkta F yoksa F satırı eklenmez', () => {
   const out = buildNest(t, interpret(t), { ...base, count: 2 }).text.split('\n');
   const i = out.findIndex((l) => l.startsWith('G90 G0 Z'));
   assert.ok(!out[i + 1].startsWith('F'));
+});
+
+// ---- soğutmalı kesim: satranç tahtası sırası ve bekleme ----
+
+// zikzak sırasında hücreler (buildNest ile aynı): k → { r, c }
+const zigzag = (rows, cols, count) => Array.from({ length: count }, (_, k) => {
+  const r = Math.floor(k / cols);
+  const pos = k % cols;
+  return { r, c: r % 2 === 0 ? pos : cols - 1 - pos, k };
+});
+const touching = (a, b) => Math.abs(a.r - b.r) + Math.abs(a.c - b.c) === 1;
+
+test('skipOrder: aynı hücreler, arka arkaya iki kopya yan yana değil', () => {
+  for (const [rows, cols, count] of [[3, 3, 9], [4, 5, 20], [5, 1, 5], [1, 5, 5], [3, 4, 10], [6, 3, 17], [7, 3, 21]]) {
+    const cells = zigzag(rows, cols, count);
+    const out = skipOrder(cells);
+    assert.deepEqual(out.map((x) => x.k).sort((a, b) => a - b), cells.map((x) => x.k), `${rows}x${cols}: hücreler aynı`);
+    for (let i = 1; i < out.length; i++) {
+      assert.ok(!touching(out[i - 1], out[i]), `${rows}x${cols}x${count}: ${i}. ile önceki yan yana`);
+    }
+  }
+});
+
+test('skipOrder: önce bir atlayarak tur (satranç tahtası), sonra kalanlar', () => {
+  const out = skipOrder(zigzag(1, 5, 5)).map((x) => x.c);
+  assert.deepEqual(out, [0, 2, 4, 1, 3]);
+  assert.deepEqual(skipOrder([]), []);
+  assert.deepEqual(skipOrder(zigzag(1, 1, 1)).map((x) => x.k), [0]);
+});
+
+test('buildNest: atlayarak sıra ve kopyalar arası bekleme', () => {
+  const text = read('uc-sekil.nc'); const p = interpret(text);
+  const opts = { ...base, count: 5, sheetW: 1000, sheetH: 60 }; // tek sıra, 5 sütun
+  const plain = buildNest(text, p, opts);
+  const skip = buildNest(text, p, { ...opts, order: 'skip', waitSec: 12 });
+  // kesim sırası: sütun 0, 2, 4, 1, 3
+  const xs = (cells) => cells.map((c) => c.dx);
+  const px = xs(plain.cells);
+  assert.deepEqual(xs(skip.cells), [px[0], px[2], px[4], px[1], px[3]]);
+  // ilk delme noktaları da aynı sırada
+  const q = interpret(skip.text);
+  const per = p.contours.length;
+  const firstX = (prog, n) => prog.contours[n * per].startXY[0];
+  const qp = interpret(plain.text);
+  assert.ok(near(firstX(q, 1), firstX(qp, 2)) && near(firstX(q, 3), firstX(qp, 1)));
+  // bekleme: her kopyadan sonra (sonuncu hariç) güvenli yükseklikte, torç kapalı
+  assert.equal((skip.text.match(/^G4 P12\b/gm) || []).length, 4);
+  assert.match(skip.text, /G90 G0 Z10\r?\nG4 P12/);
+  assert.equal((plain.text.match(/^G4 P12\b/gm) || []).length, 0);
+  assert.equal(q.contours.length, 5 * per);
+});
+
+test('buildNest: bekleme 0 ya da geçersizse satır eklenmez', () => {
+  const text = read('uc-sekil.nc'); const p = interpret(text);
+  for (const waitSec of [0, -5, NaN, undefined]) {
+    const t = buildNest(text, p, { ...base, count: 3, waitSec }).text;
+    assert.equal(buildNest(text, p, { ...base, count: 3 }).text, t);
+  }
 });
 
 test('MAX_COUNT dışa aktarılır', async () => {

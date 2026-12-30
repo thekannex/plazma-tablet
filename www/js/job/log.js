@@ -179,13 +179,23 @@ export class JobLog extends EventTarget {
     this._check(safeSet(this.storage, k(this.entry.id, 'notes'), JSON.stringify(this.entry.notes), this.entry.id));
   }
 
-  // result: 'done' ya da kesinti nedeni ('pause', 'stop', 'usb', 'reset', 'alarm', 'error', 'other')
+  // result: 'done' ya da kesinti nedeni ('pause', 'stop', 'usb', 'power', 'reset', 'alarm', 'error', 'other')
   finish(result) {
     if (!this.entry) return;
     this.flush();
     this.entry.result = result;
     this.entry.endedAt = this.now();
     this._check(setResult(this.storage, this.entry.id, result, this.entry.endedAt));
+  }
+
+  // Kesinti nedeni sonradan netleşti (bağlantı koptu → elektrik kesildi). Kayıt bu arada kapatıldıysa
+  // (ör. 'resumed') dokunulmaz. → değiştiyse true
+  reclassify(result) {
+    const e = this.entry;
+    if (!e?.result || readIndex(this.storage).find((x) => x.id === e.id)?.result !== e.result) return false;
+    e.result = result;
+    this._check(setResult(this.storage, e.id, result, e.endedAt));
+    return true;
   }
 
   // Kesinti geri alındı (ör. USB geç bağlandı, iş sürüyordu): kayıt sürer
